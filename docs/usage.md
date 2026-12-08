@@ -167,6 +167,23 @@ freehand mcp call files read_file '{"path": "todo.md"}'
 Servers are kept under `mcp_servers` in `~/.freehand/config.json`. `${NAME}` in `--env` and `--header` values is
 read from the environment at each call, so a token does not have to be in the file.
 
+A server that asks for OAuth (it answers `401` with a `WWW-Authenticate: Bearer resource_metadata=...` header) needs no
+header at all. Add it by its URL and sign in once:
+
+```bash
+freehand mcp add glean --url https://example.com/mcp
+freehand mcp login glean          # opens your browser; --no-browser prints the link instead
+freehand mcp logout glean         # forget the sign-in; `freehand mcp remove` forgets it too
+```
+
+Freehand finds the server's authorization server (RFC 9728 and RFC 8414), registers a client there (RFC 7591), and
+signs in with the authorization code flow and PKCE through a loopback address. The tokens are kept in
+`~/.freehand/mcp-oauth.json` (readable by your account only), the access token is sent as `Authorization: Bearer`,
+and it is renewed from the refresh token before it expires, or once after a `401`. If the refresh is refused, the
+call says to run `freehand mcp login NAME` again. A server that does not allow registering a client takes
+`"oauth": {"client_id": "...", "client_secret": "${NAME}", "scope": "..."}` in its `mcp_servers` entry. An
+`Authorization` header of your own, as above, is used instead of a sign-in.
+
 A session whose first message is sent while servers are set up is told their names and the `tools` and `call`
 commands, nothing more. The model lists a server's tools when it wants them, so no tool description is in the
 context before that, and a session without servers starts as it always did.
