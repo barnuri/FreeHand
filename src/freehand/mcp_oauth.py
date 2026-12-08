@@ -1,6 +1,8 @@
-"""OAuth for MCP servers reached over HTTP: `freehand mcp login NAME`, then the token is used and renewed by itself.
+"""OAuth for MCP servers reached over HTTP: the first call that gets a 401 signs in, and the token is renewed by itself.
 
-A server that wants OAuth answers 401 with `WWW-Authenticate: Bearer resource_metadata="..."`. The sign-in follows the
+A server that wants OAuth answers 401 with `WWW-Authenticate: Bearer resource_metadata="..."`. The call that got it
+opens the person's browser (`freehand mcp login NAME` does the same on request; FREEHAND_MCP_AUTOLOGIN=0 leaves it to
+that command), and later calls use and renew the tokens without anyone being asked. The sign-in follows the
 MCP authorization spec: find the server's authorization server (RFC 9728, then RFC 8414), register a public client
 there (RFC 7591) unless config.json gives a client_id, send the person's browser through the authorization code flow
 with PKCE (RFC 7636) and a loopback redirect, and keep the tokens in ~/.freehand/mcp-oauth.json (mode 0600).
@@ -13,19 +15,21 @@ with PKCE (RFC 7636) and a loopback redirect, and keep the tokens in ~/.freehand
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import http.server
 import json
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from freehand import __version__
 from freehand.runtime import auth
@@ -63,6 +67,39 @@ def _save(data: dict[str, Any]) -> None:
         os.fsync(f.fileno())
     os.replace(tmp, path)
     os.chmod(path, 0o600)
+
+
+_held = threading.local()
+
+
+@contextlib.contextmanager
+def _locked() -> Iterator[None]:
+    """One process at a time renews or signs in: a rotating refresh token can be used once, and two calls that both
+    find no sign-in should open the browser once. The second finds what the first saved."""
+    try:
+        import fcntl
+    except ImportError:                                    # no flock: the rare race stays, nothing else changes
+        yield
+        return
+    if getattr(_held, "depth", 0):                         # this thread has it: flock on a second descriptor would wait
+        yield                                              # for itself
+        return
+    path = store_path().with_name("mcp-oauth.lock")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _held.depth = 1
+        yield
+    finally:
+        _held.depth = 0
+        os.close(fd)
+
+
+def _fresh(saved: dict[str, Any]) -> bool:
+    """Whether a saved token is good for use now: no expiry is known, or it is not near."""
+    expires = saved.get("expires_at")
+    return not isinstance(expires, (int, float)) or expires - time.time() > SKEW_S
 
 
 def entry(name: str, url: str) -> dict[str, Any] | None:
@@ -177,11 +214,12 @@ class _Callback(http.server.BaseHTTPRequestHandler):
 
 
 def login(name: str, spec: dict[str, Any], *, open_browser: bool = True, port: int = 0, timeout: float = 300.0,
-          say: Callable[[str], None] = print) -> dict[str, Any]:
-    """Sign in to the server called *name* and save the tokens. Returns what was saved, without the tokens."""
+          say: Callable[[str], None] = print, header: str | None = None) -> dict[str, Any]:
+    """Sign in to the server called *name* and save the tokens. Returns what was saved, without the tokens.
+    *header* is the `WWW-Authenticate` the server already sent; without it one is asked for."""
     url = str(spec["url"])
     conf = spec.get("oauth") if isinstance(spec.get("oauth"), dict) else {}
-    found = discover(url, challenge(url))
+    found = discover(url, challenge(url) if header is None else header)
     scope = str(conf.get("scope") or found["scope"] or "")
     try:
         httpd = http.server.HTTPServer(("127.0.0.1", port), _Callback)
@@ -233,9 +271,10 @@ def login(name: str, spec: dict[str, Any], *, open_browser: bool = True, port: i
         raise _problem("the token endpoint", status, token)
     saved = {"url": url, "client_id": client_id, "token_endpoint": found["token_endpoint"], "scope": scope,
              **({"client_secret": secret} if secret and not conf.get("client_secret") else {}), **_tokens(token, {})}
-    data = _load()
-    data[name] = saved
-    _save(data)
+    with _locked():
+        data = _load()
+        data[name] = saved
+        _save(data)
     return {k: saved.get(k) for k in ("url", "scope", "expires_at")} | {"refreshable": bool(saved.get("refresh_token"))}
 
 
@@ -279,7 +318,26 @@ def access_token(name: str, url: str, spec: dict[str, Any] | None = None) -> str
     saved = entry(name, url)
     if saved is None:
         return None
-    expires = saved.get("expires_at")
-    if not isinstance(expires, (int, float)) or expires - time.time() > SKEW_S:
+    if _fresh(saved):
         return str(saved["access_token"])
-    return refresh(name, url, spec)
+    with _locked():
+        saved = entry(name, url)                           # another call may have renewed it while this one waited
+        if saved is None:
+            return None
+        return str(saved["access_token"]) if _fresh(saved) else refresh(name, url, spec)
+
+
+def renew(name: str, url: str, spec: dict[str, Any], stale: str | None, header: str,
+          say: Callable[[str], None], signin: bool = True) -> str | None:
+    """A token to try again with after the server answered 401 to *stale* (None: no token was sent). Another call's
+    new token if there is one, else a renewed one, else, when allowed, a new sign-in. None if nothing works."""
+    with _locked():
+        saved = entry(name, url)
+        if saved is not None and saved["access_token"] != stale and _fresh(saved):
+            return str(saved["access_token"])
+        token = refresh(name, url, spec)
+        if token or not signin:
+            return token
+        login(name, spec, say=say, header=header)
+        saved = entry(name, url)
+        return str(saved["access_token"]) if saved else None

@@ -107,13 +107,12 @@ def fake(monkeypatch):
     server.close()
 
 
-def test_login_saves_a_token_that_is_used_renewed_and_forgotten(fake, capsys):
+def test_the_first_call_signs_in_by_itself_and_the_token_is_then_used_and_renewed(fake, capsys):
     assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
-    assert cli.main(["mcp", "tools", "docs"]) == 1
-    assert "run `freehand mcp login docs`" in capsys.readouterr().err
-
-    assert cli.main(["mcp", "login", "docs", "--timeout", "20"]) == 0
-    assert "Signed in to docs" in capsys.readouterr().out
+    capsys.readouterr()
+    assert cli.main(["mcp", "tools", "docs", "--timeout", "20"]) == 0       # no login command: the 401 starts it
+    out, err = capsys.readouterr()
+    assert out == "search  Search.\n" and "Sign in to docs in your browser" in err   # the link is on stderr
     assert fake.registered[0]["token_endpoint_auth_method"] == "none" and fake.registered[0]["redirect_uris"]
     form = fake.token_forms[0]
     assert form["grant_type"] == "authorization_code" and form["code_verifier"] and form["resource"] == fake.url
@@ -122,6 +121,7 @@ def test_login_saves_a_token_that_is_used_renewed_and_forgotten(fake, capsys):
     assert "tok-1" not in json.dumps(session.load_settings())          # config.json never holds a token
 
     assert cli.main(["mcp", "tools", "docs"]) == 0 and capsys.readouterr().out == "search  Search.\n"
+    assert fake.issued == 1                                            # the saved token was used: no second sign-in
     assert cli.main(["mcp", "list"]) == 0 and "(signed in)" in capsys.readouterr().out
 
     saved = json.loads(path.read_text())
@@ -137,12 +137,45 @@ def test_login_saves_a_token_that_is_used_renewed_and_forgotten(fake, capsys):
     assert json.loads(path.read_text())["docs"]["access_token"] == "tok-3"
 
     fake.valid.clear()
-    fake.refresh_ok = False                                            # the refresh token is refused too
-    capsys.readouterr()
-    assert cli.main(["mcp", "tools", "docs"]) == 1
-    assert "The sign-in has expired; run `freehand mcp login docs`." in capsys.readouterr().err
+    fake.refresh_ok = False                                            # the refresh token is refused too: sign in again
+    assert cli.main(["mcp", "tools", "docs", "--timeout", "20"]) == 0
+    assert json.loads(path.read_text())["docs"]["access_token"] == "tok-4"
 
     assert cli.main(["mcp", "logout", "docs"]) == 0 and "docs" not in json.loads(path.read_text())
+
+
+def test_autologin_can_be_turned_off_and_login_still_works(fake, capsys, monkeypatch):
+    monkeypatch.setenv("FREEHAND_MCP_AUTOLOGIN", "0")
+    assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
+    assert cli.main(["mcp", "tools", "docs"]) == 1
+    assert "run `freehand mcp login docs`" in capsys.readouterr().err and not fake.registered
+    assert cli.main(["mcp", "login", "docs", "--timeout", "20"]) == 0
+    assert "Signed in to docs" in capsys.readouterr().out
+    assert cli.main(["mcp", "tools", "docs"]) == 0
+
+
+def test_a_401_that_is_not_an_oauth_challenge_does_not_open_a_browser(fake, capsys, monkeypatch):
+    opened = []
+    monkeypatch.setattr(mcp_oauth.webbrowser, "open", lambda link: opened.append(link))
+    monkeypatch.setattr(fake.httpd.RequestHandlerClass, "send", lambda self, status, body=None, extra=None: (
+        self.send_response(status), self.send_header("Content-Length", "0"), self.end_headers()))
+    assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
+    assert cli.main(["mcp", "tools", "docs"]) == 1
+    assert "HTTP 401" in capsys.readouterr().err and not opened and not fake.registered
+
+
+def test_a_token_another_call_just_saved_is_used_instead_of_a_second_refresh(fake):
+    assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
+    assert cli.main(["mcp", "tools", "docs", "--timeout", "20"]) == 0
+    spec = {"url": fake.url}
+    token = mcp_oauth.renew("docs", fake.url, spec, stale="an-older-token", header="", say=print, signin=False)
+    assert token == "tok-1" and len(fake.token_forms) == 1             # no refresh: it was already newer
+    saved = json.loads(mcp_oauth.store_path().read_text())
+    saved["docs"]["expires_at"] = 1                                    # an expired token is not "newer", whatever it is
+    saved["docs"]["refresh_token"] = "refused"
+    mcp_oauth.store_path().write_text(json.dumps(saved))
+    fake.refresh_ok = False
+    assert mcp_oauth.renew("docs", fake.url, spec, stale=None, header="", say=print, signin=False) is None
 
 
 def test_a_header_of_the_person_s_own_is_used_instead_of_a_sign_in(fake, capsys, monkeypatch):
