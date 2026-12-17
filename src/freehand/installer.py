@@ -1,19 +1,34 @@
 """Runs an automatic update. A session that has ended turns its own process into this program (updates.install), so no
 thread of it can go on using files that are being replaced. Run by path, and standard library only, for the same reason.
 
-    installer.py wait LOCK LIMIT LATEST LOG COMMAND...     in the terminal: start the update and say how it went
-    installer.py guard LIMIT COMMAND...                    in the background: run COMMAND, for at most LIMIT seconds
+    installer.py wait LOCK LIMIT LATEST TRIED LOG COMMAND...   in the terminal: start the update, say how it went
+    installer.py guard LIMIT COMMAND...                        in the background: run COMMAND, at most LIMIT seconds
 """
 from __future__ import annotations
 
+import fcntl
 import os
 import signal
 import subprocess
 import sys
+from pathlib import Path
 
 
-def wait(lock: str, limit: str, latest: str, log: str, *command: str) -> None:
+def wait(lock: str, limit: str, latest: str, tried: str, log: str, *command: str) -> None:
     try:
+        # Given up first: some systems keep a share that cannot be made exclusive, and two sessions that end together
+        # would then refuse each other.
+        fcntl.flock(int(lock), fcntl.LOCK_UN)
+        fcntl.flock(int(lock), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:                          # not a try: the next session to end can install it
+        print(f"Freehand {latest} was not installed: another Freehand is using this installation")
+        return
+    except OSError as exc:
+        Path(tried).touch()
+        print(f"Freehand {latest} was not installed: its folder cannot be locked ({exc}). Run: freehand update")
+        return
+    try:
+        Path(tried).touch()
         with open(log, "wb") as out:                 # its own session: the installer does not get the Ctrl-C
             guard = subprocess.Popen([sys.executable, "-I", __file__, "guard", limit, *command],
                                      cwd=os.path.dirname(log), stdin=subprocess.DEVNULL, stdout=out,

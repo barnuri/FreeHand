@@ -12,7 +12,6 @@ import sys
 import threading
 import time
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -40,9 +39,10 @@ def installed(tmp_path, monkeypatch):
     return publish
 
 
-def become(argv, env, interrupt=False):
+def become(argv, env, interrupt=False, inherit=True):
     """For updates._become, which would end pytest: the same program, with the same lock, as a child."""
-    process = subprocess.Popen(argv, env=env, close_fds=False, stdout=subprocess.PIPE, text=True)
+    process = subprocess.Popen(argv, env=env, close_fds=not inherit, stdout=subprocess.PIPE, text=True)
+    os.close(int(argv[argv.index("wait") + 1]))
     first = process.stdout.readline()
     if interrupt:
         process.send_signal(signal.SIGINT)
@@ -195,21 +195,34 @@ def test_a_freehand_started_during_an_update_waits_and_starts_over(installed, is
     assert err.count("Freehand is being updated") == 1
 
 
-def test_nothing_of_the_session_still_runs_while_its_files_are_replaced(isolated_home, tmp_path):
-    beat, closed, seen = tmp_path / "beat", tmp_path / "closed", tmp_path / "seen"
+def ending_session(tmp_path, installer_body, before_the_end):
+    """A process that takes its lock as every command does, runs *before_the_end*, and then ends as a session does."""
     script = tmp_path / "installer.py"
-    script.write_text(f"""
-import os, time
-before = os.path.getsize({str(beat)!r})
-time.sleep(0.5)
-open({str(seen)!r}, "w").write(f"{{os.path.getsize({str(beat)!r}) - before}} {{os.path.exists({str(closed)!r})}}")
-""", encoding="utf-8")
+    script.write_text(installer_body, encoding="utf-8")
     code = f"""
-import atexit, pathlib, sys, threading, time
+import atexit, pathlib, subprocess, sys, threading, time
 from freehand import cli, installation, updates
 installation.folder = lambda: pathlib.Path({str(tmp_path)!r})
 cli.update_command = lambda prefix, package: [sys.executable, {str(script)!r}]
 installation.use()
+{before_the_end}
+updates.install()
+"""
+    configure(auto_update=True)
+    updates._save(latest=NEWER, checked=time.time())
+    env = {k: v for k, v in os.environ.items() if k != "FREEHAND_NO_UPDATE_CHECK"}
+    return subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def test_nothing_of_the_session_still_runs_while_its_files_are_replaced(isolated_home, tmp_path):
+    beat, closed, seen = tmp_path / "beat", tmp_path / "closed", tmp_path / "seen"
+    session_process = ending_session(tmp_path, f"""
+import os, time
+before = os.path.getsize({str(beat)!r})
+time.sleep(0.5)
+open({str(seen)!r}, "w").write(f"{{os.path.getsize({str(beat)!r}) - before}} {{os.path.exists({str(closed)!r})}}")
+""", f"""
 def work():
     while True:
         open({str(beat)!r}, "a").write("x")
@@ -218,16 +231,36 @@ threading.Thread(target=work, daemon=True).start()
 atexit.register(lambda: open({str(closed)!r}, "w").close())
 time.sleep(0.2)
 print("session")
-updates.install()
-"""
-    configure(auto_update=True)
-    updates._save(latest=NEWER, checked=time.time())
-    env = {k: v for k, v in os.environ.items() if k != "FREEHAND_NO_UPDATE_CHECK"}
-    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
-    assert (done.returncode, done.stderr) == (0, "")
-    said = done.stdout.splitlines()
+""")
+    out, err = session_process.communicate(timeout=60)
+    assert (session_process.returncode, err) == (0, "")
+    said = out.splitlines()
     assert said[0] == "session" and "The update finished" in said[-1]
     assert seen.read_text() == "0 True"                      # no thread wrote, and what runs at exit had run
+
+
+def test_a_session_keeps_updates_away_until_nothing_of_it_runs(isolated_home, tmp_path):
+    # Another Freehand runs when the session ends, and is gone before the session's exit handlers are.
+    probe = tmp_path / "probe"
+    other = (f"import pathlib, sys; from freehand import installation; "
+             f"installation.folder = lambda: pathlib.Path({str(tmp_path)!r}); installation.use(); "
+             "print('running', flush=True); sys.stdin.read()")
+    session_process = ending_session(tmp_path, "", f"""
+other = subprocess.Popen([sys.executable, "-c", {other!r}], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+other.stdout.readline()
+def closing():
+    other.communicate("")
+    try:
+        installation.fcntl.flock(installation._open(), installation.fcntl.LOCK_EX | installation.fcntl.LOCK_NB)
+        found = "an update could start"
+    except BlockingIOError:
+        found = "kept away"
+    open({str(probe)!r}, "w").write(found)
+atexit.register(closing)
+""")
+    out, err = session_process.communicate(timeout=60)
+    assert (session_process.returncode, err) == (0, "")
+    assert probe.read_text() == "kept away"
 
 
 def test_installations_that_share_a_home_update_separately(installed, tmp_path, monkeypatch, capsys):
@@ -294,15 +327,21 @@ def test_an_installer_that_hangs_is_stopped_and_lets_freehand_start(installed, i
     assert size and beat.stat().st_size == size              # what the installer started is gone too
 
 
-def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_home, monkeypatch, capsys):
-    def refuse(*args):
-        raise OSError(errno.ENOLCK, "No locks available")
-    monkeypatch.setattr(installation, "fcntl", SimpleNamespace(flock=refuse, LOCK_SH=1, LOCK_EX=2, LOCK_NB=4))
+@pytest.mark.parametrize("where", ["nowhere", "installer"])
+def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_home, tmp_path, monkeypatch, capsys,
+                                                           where):
+    installer(tmp_path, monkeypatch, "")
+    if where == "nowhere":
+        monkeypatch.setattr(installation, "fcntl", None)
+        reason = os.strerror(errno.ENOLCK)
+    else:                                                    # a lock that fails there: its descriptor is closed
+        monkeypatch.setattr(updates, "_become", lambda argv, env: become(argv, env, inherit=False))
+        reason = "its folder cannot be locked"
     configure(auto_update=True)
     check()
     updates.install()
     said = capsys.readouterr().out
-    assert "No locks available" in said and "freehand update" in said and "another Freehand" not in said
+    assert reason in said and "freehand update" in said and "another Freehand" not in said
     assert not (isolated_home / "update.log").exists()
     updates.install()
     assert capsys.readouterr().out == ""                     # said once a day
@@ -345,13 +384,20 @@ def together(monkeypatch):
     return run
 
 
-def test_sessions_that_end_together_install_once(installed, tmp_path, monkeypatch, together):
+def test_sessions_that_end_together_install_once(isolated_home, tmp_path):
     ran = tmp_path / "ran"
-    installer(tmp_path, monkeypatch, f"open({str(ran)!r}, 'a').write('x')")
-    configure(auto_update=True)
-    check()
-    together(updates.install)
+    sessions = [ending_session(tmp_path, f"open({str(ran)!r}, 'a').write('x')",
+                               "print('running', flush=True); sys.stdin.read()") for _ in range(4)]
+    for process in sessions:
+        assert process.stdout.readline().strip() == "running"
+    for process in sessions:
+        process.stdin.close()
+    said = []
+    for process in sessions:
+        said.append(process.stdout.read())
+        assert (process.wait(60), process.stderr.read()) == (0, "")
     assert ran.read_text() == "x"
+    assert sum("The update finished" in text for text in said) == 1
 
 
 def test_sessions_that_start_together_check_once(installed, monkeypatch, together):

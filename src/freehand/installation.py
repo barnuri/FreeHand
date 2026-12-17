@@ -56,18 +56,7 @@ def use() -> None:
     _shared = fd
 
 
-def replace() -> int:
-    """The exclusive lock as a file descriptor, for the installer to inherit: it then lasts as long as the installer.
-    BlockingIOError while another Freehand runs from these files, any other OSError when they cannot be locked. Gives
-    up this process's own share either way."""
-    global _shared
-    if _shared is not None:
-        os.close(_shared)
-        _shared = None
-    fd = _open()
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(fd)
-        raise
-    return fd
+def held() -> int:
+    """This process's lock, for the program it turns into (updates._become), which makes it exclusive. Given up any
+    earlier, it would let another session's installer in while threads and exit handlers of this process still run."""
+    return _open() if _shared is None else _shared

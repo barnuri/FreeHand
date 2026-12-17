@@ -3,6 +3,7 @@ set `"auto_update": true`. Only the interactive terminal session calls this; hea
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import re
@@ -30,7 +31,7 @@ def _version(text: Any) -> tuple[int, ...] | None:
 
 
 def _state() -> dict[str, Any]:
-    """What the last check and the last updates left: {"checked": time, "latest": version, "tried <folder>": time}."""
+    """What the last check left: {"checked": time, "latest": version}."""
     try:
         data = json.loads((auth.home() / "update.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -43,24 +44,31 @@ def _save(**changes: Any) -> None:
         session._atomic_write_json(auth.home() / "update.json", {**_state(), **changes})
 
 
-def _within_a_day(state: dict[str, Any], key: str) -> bool:
-    at = state.get(key)
+def _within_a_day(at: Any) -> bool:
     return isinstance(at, (int, float)) and 0 <= time.time() - at < DAY_S
 
 
-def _claim(key: str) -> bool:
-    """Take today's turn at *key*. One of several sessions gets it: the lock covers the look and the write."""
+def _claim_check() -> bool:
+    """Take today's check. One of several sessions gets it: the lock covers the look and the write."""
     with session._settings_lock():
         state = _state()
-        if _within_a_day(state, key):
+        if _within_a_day(state.get("checked")):
             return False
-        session._atomic_write_json(auth.home() / "update.json", {**state, key: time.time()})
+        session._atomic_write_json(auth.home() / "update.json", {**state, "checked": time.time()})
         return True
 
 
-def _tried() -> str:
-    """The key of this installation's last update: several installations can share one home."""
-    return f"tried {installation.folder()}"
+def _tried() -> Path:
+    """Touched when an update of this installation is tried: several installations can share one home."""
+    name = hashlib.sha256(os.fsencode(str(installation.folder()))).hexdigest()[:16]
+    return auth.home() / f"update-{name}.tried"
+
+
+def _tried_today() -> bool:
+    try:
+        return _within_a_day(_tried().stat().st_mtime)
+    except OSError:
+        return False
 
 
 def _command() -> list[str] | None:
@@ -84,12 +92,12 @@ def newer() -> str | None:
 
 def check_later() -> threading.Thread | None:
     """Ask for the latest release in the background, at most once a day. The next start shows what it finds."""
-    if mode() == "off" or _within_a_day(_state(), "checked"):
+    if mode() == "off" or _within_a_day(_state().get("checked")):
         return None
 
     def work() -> None:
         try:
-            if not _claim("checked"):
+            if not _claim_check():
                 return
             with urllib.request.urlopen(INDEX, timeout=10) as resp:
                 latest = json.load(resp)["info"]["version"]
@@ -107,7 +115,7 @@ def notice() -> str | None:
     latest, how = newer(), mode()
     if latest is None or how == "off":
         return None
-    if how == "auto" and not _within_a_day(_state(), _tried()):
+    if how == "auto" and not _tried_today():
         return f"Freehand {latest} is available and will be installed when this session ends"
     return f"Freehand {latest} is available: freehand update"
 
@@ -118,38 +126,22 @@ def install() -> None:
     under a thread the session left behind, would mix two versions. Nothing is installed while another Freehand runs
     from the same files, and one that starts meanwhile waits for the installer."""
     latest, cmd = newer(), _command()
-    if latest is None or cmd is None or mode() != "auto" or _within_a_day(_state(), _tried()):
+    if latest is None or cmd is None or mode() != "auto" or _tried_today():
         return
-    try:
-        lock = installation.replace()
-    except BlockingIOError:
-        print(f"Freehand {latest} was not installed: another Freehand is using this installation")
-        return
-    except OSError as exc:
-        if _claim(_tried()):
-            print(f"Freehand {latest} was not installed: its folder cannot be locked ({exc}). Run: freehand update")
-        return
-    try:
-        _install(latest, cmd, lock)
-    finally:
-        os.close(lock)
-
-
-def _install(latest: str, cmd: list[str], lock: int) -> None:
     # `python -m pip` must not import from the working directory or PYTHONPATH.
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     if cmd[:3] == [sys.executable, "-m", "pip"]:
         cmd = pylaunch.module_command("pip", *cmd[3:])
     try:
-        if not _claim(_tried()):
-            return
         if not shutil.which(cmd[0]):
             raise FileNotFoundError(f"{cmd[0]} is not on PATH")
+        lock = installation.held()
         os.set_inheritable(lock, True)
         program = Path(__file__).with_name("installer.py")
         _become([sys.executable, "-I", str(program), "wait", str(lock), str(installation.LIMIT_S), latest,
-                 str(auth.home() / "update.log"), *cmd], env)
+                 str(_tried()), str(auth.home() / "update.log"), *cmd], env)
     except OSError as exc:
+        _tried().touch()
         print(f"Freehand {latest} was not installed ({exc}). Run: freehand update")
 
 
