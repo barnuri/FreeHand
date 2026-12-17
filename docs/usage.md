@@ -362,9 +362,11 @@ Freehand 0.1.6 is available: freehand update
 
 `"auto_update": true` in `~/.freehand/config.json` runs the same command for you when the session ends, and the shell
 comes back once it has finished. Ctrl-C stops waiting and leaves it running in the background. Its output is in
-`~/.freehand/update.log`; an update that failed is tried again a day later. Nothing is installed while another Freehand
+`~/.freehand/update.log`; an update that failed is tried again a day later. One that has not finished after 10 minutes
+is stopped; if Freehand no longer starts after that, install it again. Nothing is installed while another Freehand
 runs from the same installation, such as a second terminal, a `freehand -p` run or a `freehand web` server; the
 next session to end with none running does it. A Freehand started during an automatic update waits for it to finish.
+Where the file system cannot lock the installation's folder, nothing is installed and Freehand says so.
 `"auto_update": false`, or `FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
 
 The release on PyPI decides when to update, and the way Freehand was installed decides what you get. An installation

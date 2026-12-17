@@ -2,14 +2,21 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
+import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import freehand
+from freehand import __main__ as start
 from freehand import __version__, cli, installation, session, ui, updates
 from repl_driver import Driver, wait_until
 
@@ -204,10 +211,61 @@ def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, a
 
     def use():
         raise Started
-    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(cli.sys, "argv", ["freehand", *argv])
     monkeypatch.setattr(installation, "use", use)
     with pytest.raises(Started):
-        cli.main(argv)
+        start.main()
+
+
+def test_a_freehand_started_while_its_files_are_missing_waits_for_them(tmp_path):
+    site = tmp_path / "site-packages"
+    package, source = site / "freehand", Path(freehand.__file__).parent
+    package.mkdir(parents=True)
+    for name in ("__init__.py", "__main__.py", "installation.py"):
+        shutil.copy(source / name, package)
+    lock = os.open(site, os.O_RDONLY)
+    installation.fcntl.flock(lock, installation.fcntl.LOCK_EX)
+    process = subprocess.Popen([sys.executable, "-m", "freehand", "--version"], cwd=tmp_path, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(site)})
+    try:
+        assert "Freehand is being updated" in process.stderr.readline()
+        shutil.copytree(source, package, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    finally:
+        os.close(lock)
+    out, err = process.communicate(timeout=30)
+    assert (process.returncode, out.strip(), err) == (0, f"freehand {__version__}", "")
+
+
+def test_an_installer_that_hangs_is_stopped_and_lets_freehand_start(installed, isolated_home, tmp_path, monkeypatch,
+                                                                   capsys):
+    beat = tmp_path / "beat"
+    child = f"import time\nwhile True: open({str(beat)!r}, 'a').write('x'); time.sleep(0.05)"
+    installer(tmp_path, monkeypatch, f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}])")
+    monkeypatch.setattr(installation, "LIMIT_S", 2)
+    configure(auto_update=True)
+    check()
+    updates.install()
+    assert "The update failed" in capsys.readouterr().out
+    assert "Stopped" in (isolated_home / "update.log").read_text()
+    out, err = another_freehand(tmp_path, "print('running')").communicate(timeout=30)
+    assert (out.strip(), err) == ("running", "")
+    size = beat.stat().st_size
+    time.sleep(0.5)
+    assert size and beat.stat().st_size == size              # what the installer started is gone too
+
+
+def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_home, monkeypatch, capsys):
+    def refuse(*args):
+        raise OSError(errno.ENOLCK, "No locks available")
+    monkeypatch.setattr(installation, "fcntl", SimpleNamespace(flock=refuse, LOCK_SH=1, LOCK_EX=2, LOCK_NB=4))
+    configure(auto_update=True)
+    check()
+    updates.install()
+    said = capsys.readouterr().out
+    assert "No locks available" in said and "freehand update" in said and "another Freehand" not in said
+    assert not (isolated_home / "update.log").exists()
+    updates.install()
+    assert capsys.readouterr().out == ""                     # said once a day
 
 
 @pytest.mark.parametrize("route", ["directory", "PYTHONPATH"])

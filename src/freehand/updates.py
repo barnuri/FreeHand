@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -19,6 +20,16 @@ from freehand.runtime import auth
 
 INDEX = f"https://pypi.org/pypi/{cli.DIST}/json"
 DAY_S = 24 * 3600
+# Runs the installer and holds the lock for it, also once the session is gone. One that hangs, on a download or a Git
+# clone for instance, is killed with everything it started, so that Freehand can start again.
+GUARD = """
+import os, signal, subprocess, sys
+try:
+    sys.exit(subprocess.call(sys.argv[2:], timeout=int(sys.argv[1])))
+except subprocess.TimeoutExpired:
+    print("Stopped: not finished after", sys.argv[1], "seconds", flush=True)
+    os.killpg(0, signal.SIGKILL)
+"""
 
 
 def _version(text: Any) -> tuple[int, ...] | None:
@@ -118,9 +129,14 @@ def install() -> None:
     latest, cmd = newer(), _command()
     if latest is None or cmd is None or mode() != "auto" or _within_a_day(_state(), _tried()):
         return
-    lock = installation.replace()
-    if lock is None:
+    try:
+        lock = installation.replace()
+    except BlockingIOError:
         print(f"Freehand {latest} was not installed: another Freehand is using this installation")
+        return
+    except OSError as exc:
+        if _claim(_tried()):
+            print(f"Freehand {latest} was not installed: its folder cannot be locked ({exc}). Run: freehand update")
         return
     try:
         _install(latest, cmd, lock)
@@ -135,8 +151,11 @@ def _install(latest: str, cmd: list[str], lock: int) -> None:
     try:
         if not _claim(_tried()):
             return
+        if not shutil.which(cmd[0]):
+            raise FileNotFoundError(f"{cmd[0]} is not on PATH")
         with open(log, "wb") as out:
-            process = subprocess.Popen(cmd, cwd=auth.home(), env=env, stdin=subprocess.DEVNULL, stdout=out,
+            process = subprocess.Popen([sys.executable, "-I", "-c", GUARD, str(installation.LIMIT_S), *cmd],
+                                       cwd=auth.home(), env=env, stdin=subprocess.DEVNULL, stdout=out,
                                        stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock,))
     except OSError as exc:
         print(f"Freehand {latest} was not installed ({exc}). Run: {' '.join(cmd)}")
