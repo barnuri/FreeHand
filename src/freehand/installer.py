@@ -28,6 +28,14 @@ def wait(lock: str, limit: str, latest: str, tried: str, log: str, *command: str
         print(f"Freehand {latest} was not installed: its folder cannot be locked ({exc}). Run: freehand update")
         return
     try:
+        import time
+
+        try:
+            tried_today = 0 <= time.time() - Path(tried).stat().st_mtime < 24 * 3600
+        except OSError:
+            tried_today = False
+        if tried_today:
+            return
         Path(tried).touch()
         with open(log, "wb") as out:                 # its own session: the installer does not get the Ctrl-C
             guard = subprocess.Popen([sys.executable, "-I", __file__, "guard", limit, *command],
