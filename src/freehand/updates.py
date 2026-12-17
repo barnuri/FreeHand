@@ -146,8 +146,11 @@ def install() -> None:
 
 def _install(latest: str, cmd: list[str], lock: int) -> None:
     log = auth.home() / "update.log"
-    # `python -m pip` imports from the current directory and PYTHONPATH first, and a repository can hold a pip.py.
+    # `python -m pip` must not import from the working directory or PYTHONPATH.
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    if cmd[:3] == [sys.executable, "-m", "pip"]:
+        from freehand.runtime import pylaunch
+        cmd = pylaunch.module_command("pip", *cmd[3:])
     try:
         if not _claim(_tried()):
             return
