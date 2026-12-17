@@ -133,8 +133,10 @@ def install() -> None:
     if cmd[:3] == [sys.executable, "-m", "pip"]:
         cmd = pylaunch.module_command("pip", *cmd[3:])
     try:
-        if not shutil.which(cmd[0]):
+        executable = shutil.which(cmd[0])
+        if executable is None:
             raise FileNotFoundError(f"{cmd[0]} is not on PATH")
+        cmd[0] = os.path.abspath(executable)
         lock = installation.held()
         os.set_inheritable(lock, True)
         program = Path(__file__).with_name("installer.py")
