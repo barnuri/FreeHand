@@ -710,7 +710,12 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
         for key, value in overrides.items():         # model and effort apply to it, without becoming defaults
             if key not in bound:
                 app.agent.cfg[key] = value
-    return app.run()
+    code = app.run()
+    from freehand import updates
+    started = updates.install()
+    if started:
+        print(started)
+    return code
 
 
 def cmd_sessions(args: argparse.Namespace) -> int:

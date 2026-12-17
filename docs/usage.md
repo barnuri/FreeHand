@@ -351,6 +351,22 @@ is off when the working directory is your home directory.
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
 
+## Updates
+
+At the start of an interactive terminal session, at most once a day, Freehand asks PyPI in the background for the
+latest release. When there is a newer one, the next session opens with a line that says so:
+
+```
+Freehand 0.1.6 is available: freehand update
+```
+
+`"auto_update": true` in `~/.freehand/config.json` runs the same command for you. It starts when the session ends, not
+during it, and the next session uses the new version. Its output is in `~/.freehand/update.log`; an update that did not
+take is tried again a day later. `"auto_update": false`, or `FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
+
+Headless runs (`freehand -p`) never check or update, and neither does a source checkout. A repository cannot change the
+setting.
+
 ## Long commands and the prompt cache
 
 While a command runs, Freehand can refresh the Anthropic prompt cache rather than pay to rewrite the conversation
