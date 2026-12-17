@@ -360,9 +360,14 @@ latest release. When there is a newer one, the next session opens with a line th
 Freehand 0.1.6 is available: freehand update
 ```
 
-`"auto_update": true` in `~/.freehand/config.json` runs the same command for you. It starts when the session ends, not
-during it, and the next session uses the new version. Its output is in `~/.freehand/update.log`; an update that did not
-take is tried again a day later. `"auto_update": false`, or `FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
+`"auto_update": true` in `~/.freehand/config.json` runs the same command for you when the session ends, and the shell
+comes back once it has finished. Ctrl-C stops waiting and leaves it running in the background. Its output is in
+`~/.freehand/update.log`; an update that failed is tried again a day later. `"auto_update": false`, or
+`FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
+
+The release on PyPI decides when to update, and the way Freehand was installed decides what you get. An installation
+from the GitHub source, which is what `install.sh` makes, and any installation made with pip move to the newest commit
+on `main`, as they do with `freehand update`. One installed from PyPI with uv or pipx moves to the newest release.
 
 Headless runs (`freehand -p`) never check or update, and neither does a source checkout. A repository cannot change the
 setting.

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 
 import pytest
@@ -90,7 +91,7 @@ def test_a_damaged_state_file_counts_as_no_check(installed, isolated_home, conte
 
 
 @pytest.mark.parametrize("how", ["setting", "variable", "checkout"])
-def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypatch, how):
+def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypatch, capsys, how):
     check()
     configure(auto_update=how != "setting")
     if how == "variable":
@@ -100,48 +101,124 @@ def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypat
     monkeypatch.setattr(updates, "DAY_S", 0)
     assert not check()
     assert updates.notice() is None
-    assert updates.install() is None
+    updates.install()
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("settings", [{}, {"auto_update": "notify"}, {"auto_update": "yes"}])
-def test_only_true_installs(installed, settings):
+def test_only_true_installs(installed, capsys, settings):
     configure(**settings)
     check()
-    assert updates.notice() and updates.install() is None
+    assert updates.notice()
+    updates.install()
+    assert capsys.readouterr().out == ""
 
 
-def test_auto_update_runs_the_installer_away_from_the_project(installed, isolated_home, tmp_path, monkeypatch):
-    # `python -m pip` imports from the current directory first: a repository's own pip.py must not run
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.chdir(project)
-    installer(tmp_path, monkeypatch, "import os; print('cwd', os.getcwd(), flush=True)")
+def test_auto_update_has_finished_when_the_shell_is_back(installed, isolated_home, tmp_path, monkeypatch, capsys):
+    # a session started while files are being replaced could load a mixture of versions
+    installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
     configure(auto_update=True)
     check()
     assert "when this session ends" in updates.notice()
-    assert NEWER in updates.install()
-    log = isolated_home / "update.log"
-    wait_until(lambda: log.read_text().strip(), what="the installer")
-    assert log.read_text().strip() == f"cwd {isolated_home.resolve()}"
+    updates.install()
+    assert (isolated_home / "update.log").read_text().strip() == "installed"
+    said = capsys.readouterr().out
+    assert f"Installing Freehand {NEWER}" in said and "The update finished" in said
 
 
-def test_an_update_that_did_not_take_is_tried_again_the_next_day(installed, tmp_path, monkeypatch):
+def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed, isolated_home, tmp_path, monkeypatch,
+                                                                     capsys):
+    installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
+    configure(auto_update=True)
+    check()
+
+    def interrupt(process, *args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:
+        m.setattr(updates.subprocess.Popen, "wait", interrupt)
+        updates.install()
+    assert "goes on in the background" in capsys.readouterr().out
+    wait_until(lambda: "installed" in (isolated_home / "update.log").read_text(), what="the installer")
+
+
+@pytest.mark.parametrize("route", ["directory", "PYTHONPATH"])
+def test_the_installer_never_imports_from_the_project(installed, isolated_home, tmp_path, monkeypatch, route):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pip.py").write_text("print('repository code ran')", encoding="utf-8")
+    if route == "directory":
+        monkeypatch.chdir(project)
+    else:
+        monkeypatch.setenv("PYTHONPATH", str(project))
+    monkeypatch.setattr(cli, "update_command", lambda prefix, package: [sys.executable, "-m", "pip", "--version"])
+    configure(auto_update=True)
+    check()
+    updates.install()
+    log = (isolated_home / "update.log").read_text()
+    assert log.strip() and "repository code ran" not in log
+
+
+@pytest.fixture
+def together(monkeypatch):
+    """Run something in several sessions at once, each slow enough between reading the state and writing it."""
+    read = updates._state
+
+    def slow():
+        state = read()
+        time.sleep(0.1)
+        return state
+
+    def run(action):
+        monkeypatch.setattr(updates, "_state", slow)
+        threads = [threading.Thread(target=action) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30)
+    return run
+
+
+def test_sessions_that_end_together_install_once(installed, tmp_path, monkeypatch, together):
+    ran = tmp_path / "ran"
+    installer(tmp_path, monkeypatch, f"open({str(ran)!r}, 'a').write('x')")
+    configure(auto_update=True)
+    check()
+    together(updates.install)
+    assert ran.read_text() == "x"
+
+
+def test_sessions_that_start_together_check_once(installed, monkeypatch, together):
+    asked, urlopen = [], updates.urllib.request.urlopen
+
+    def count(*args, **kwargs):
+        asked.append(args)
+        return urlopen(*args, **kwargs)
+    monkeypatch.setattr(updates.urllib.request, "urlopen", count)
+    together(check)
+    assert len(asked) == 1
+
+
+def test_an_update_that_failed_is_tried_again_the_next_day(installed, tmp_path, monkeypatch, capsys):
     installer(tmp_path, monkeypatch, "raise SystemExit(1)")
     configure(auto_update=True)
     check()
-    assert updates.install()
-    assert updates.install() is None
+    updates.install()
+    assert "The update failed (exit 1)" in capsys.readouterr().out
+    updates.install()
+    assert capsys.readouterr().out == ""
     assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
     now = time.time()
     monkeypatch.setattr(updates.time, "time", lambda: now + updates.DAY_S + 1)
-    assert updates.install()
+    updates.install()
+    assert "The update failed" in capsys.readouterr().out
 
 
-def test_a_missing_installer_is_reported(installed, monkeypatch):
+def test_a_missing_installer_is_reported(installed, monkeypatch, capsys):
     monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["freehand-no-such-installer"])
     configure(auto_update=True)
     check()
-    assert "was not installed" in updates.install()
+    updates.install()
+    assert "was not installed" in capsys.readouterr().out
 
 
 def test_the_terminal_shows_the_line_and_checks_at_start(installed, tmp_path):
@@ -156,7 +233,7 @@ def test_the_terminal_shows_the_line_and_checks_at_start(installed, tmp_path):
         d.quit()
 
 
-def test_the_update_starts_after_the_session_has_ended(installed, tmp_path, monkeypatch, capsys):
+def test_the_update_starts_after_the_session_has_ended(installed, tmp_path, monkeypatch):
     order = []
 
     class App:
@@ -170,11 +247,10 @@ def test_the_update_starts_after_the_session_has_ended(installed, tmp_path, monk
     monkeypatch.setattr(ui, "Interactive", App)
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True, raising=False)
     monkeypatch.setattr(session, "trust", lambda cwd: True)
-    monkeypatch.setattr(updates, "install", lambda: order.append("install") or "Installing")
+    monkeypatch.setattr(updates, "install", lambda: order.append("install"))
     args = argparse.Namespace(resume=None, cont=False, first=None)
     assert cli.run_interactive(tmp_path, args, {}) == 0
     assert order == ["session", "install"]
-    assert "Installing" in capsys.readouterr().out
 
 
 def test_a_headless_run_neither_checks_nor_updates(installed, tmp_path, monkeypatch):

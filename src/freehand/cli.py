@@ -712,9 +712,7 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
                 app.agent.cfg[key] = value
     code = app.run()
     from freehand import updates
-    started = updates.install()
-    if started:
-        print(started)
+    updates.install()
     return code
 
 

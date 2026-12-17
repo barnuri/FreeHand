@@ -42,9 +42,19 @@ def _save(**changes: Any) -> None:
         session._atomic_write_json(auth.home() / "update.json", {**_state(), **changes})
 
 
-def _within_a_day(key: str) -> bool:
-    at = _state().get(key)
+def _within_a_day(state: dict[str, Any], key: str) -> bool:
+    at = state.get(key)
     return isinstance(at, (int, float)) and 0 <= time.time() - at < DAY_S
+
+
+def _claim(key: str) -> bool:
+    """Take today's turn at *key*. One of several sessions gets it: the lock covers the look and the write."""
+    with session._settings_lock():
+        state = _state()
+        if _within_a_day(state, key):
+            return False
+        session._atomic_write_json(auth.home() / "update.json", {**state, key: time.time()})
+        return True
 
 
 def _command() -> list[str] | None:
@@ -68,12 +78,13 @@ def newer() -> str | None:
 
 def check_later() -> threading.Thread | None:
     """Ask for the latest release in the background, at most once a day. The next start shows what it finds."""
-    if mode() == "off" or _within_a_day("checked"):
+    if mode() == "off" or _within_a_day(_state(), "checked"):
         return None
 
     def work() -> None:
         try:
-            _save(checked=time.time())
+            if not _claim("checked"):
+                return
             with urllib.request.urlopen(INDEX, timeout=10) as resp:
                 latest = json.load(resp)["info"]["version"]
             if _version(latest):
@@ -90,24 +101,34 @@ def notice() -> str | None:
     latest, how = newer(), mode()
     if latest is None or how == "off":
         return None
-    if how == "auto" and not _within_a_day("tried"):
+    if how == "auto" and not _within_a_day(_state(), "tried"):
         return f"Freehand {latest} is available and will be installed when this session ends"
     return f"Freehand {latest} is available: freehand update"
 
 
-def install() -> str | None:
-    """With auto_update on, start the update and return what to tell the person. Called once the session has ended:
-    Freehand imports modules as it needs them, so replacing its files under a session would mix two versions."""
+def install() -> None:
+    """With auto_update on, update and say how it went. Called once the session has ended: Freehand imports modules as
+    it needs them, so replacing its files under a session would mix two versions. It waits for the installer, because
+    a session started from the shell meanwhile would have the same problem."""
     latest, cmd = newer(), _command()
-    if latest is None or cmd is None or mode() != "auto" or _within_a_day("tried"):
-        return None
+    if latest is None or cmd is None or mode() != "auto":
+        return
     log = auth.home() / "update.log"
+    # `python -m pip` imports from the current directory and PYTHONPATH first, and a repository can hold a pip.py.
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     try:
-        _save(tried=time.time())
+        if not _claim("tried"):
+            return
         with open(log, "wb") as out:
-            # Not in the project: `python -m pip` would import a pip.py that a repository put there.
-            subprocess.Popen(cmd, cwd=auth.home(), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                             start_new_session=True)
+            process = subprocess.Popen(cmd, cwd=auth.home(), env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                       stderr=subprocess.STDOUT, start_new_session=True)
     except OSError as exc:
-        return f"Freehand {latest} was not installed ({exc}). Run: {' '.join(cmd)}"
-    return f"Installing Freehand {latest} in the background for the next start · log: {log}"
+        print(f"Freehand {latest} was not installed ({exc}). Run: {' '.join(cmd)}")
+        return
+    try:
+        print(f"Installing Freehand {latest} · Ctrl-C stops waiting for it", flush=True)
+        code = process.wait()
+    except KeyboardInterrupt:                        # its own session: the installer does not get the Ctrl-C
+        print(f"The update goes on in the background · log: {log}")
+        return
+    print("The update finished" if code == 0 else f"The update failed (exit {code})", f"· log: {log}")
