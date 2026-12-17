@@ -2,11 +2,11 @@
 set `"auto_update": true`. Only the interactive terminal session calls this; headless runs never do."""
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -16,20 +16,10 @@ from typing import Any
 
 import freehand
 from freehand import __version__, cli, installation, session
-from freehand.runtime import auth
+from freehand.runtime import auth, pylaunch
 
 INDEX = f"https://pypi.org/pypi/{cli.DIST}/json"
 DAY_S = 24 * 3600
-# Runs the installer and holds the lock for it, also once the session is gone. One that hangs, on a download or a Git
-# clone for instance, is killed with everything it started, so that Freehand can start again.
-GUARD = """
-import os, signal, subprocess, sys
-try:
-    sys.exit(subprocess.call(sys.argv[2:], timeout=int(sys.argv[1])))
-except subprocess.TimeoutExpired:
-    print("Stopped: not finished after", sys.argv[1], "seconds", flush=True)
-    os.killpg(0, signal.SIGKILL)
-"""
 
 
 def _version(text: Any) -> tuple[int, ...] | None:
@@ -123,9 +113,10 @@ def notice() -> str | None:
 
 
 def install() -> None:
-    """With auto_update on, update and say how it went. Called once the session has ended: Freehand imports modules as
-    it needs them, so replacing its files under a run would mix two versions. Nothing is installed while another
-    Freehand runs from the same files, and one that starts meanwhile waits for the installer."""
+    """With auto_update on, update and say how it went. Called once the session has ended, and does not return when
+    there is something to install: Freehand imports modules as it needs them, so replacing its files under a run, or
+    under a thread the session left behind, would mix two versions. Nothing is installed while another Freehand runs
+    from the same files, and one that starts meanwhile waits for the installer."""
     latest, cmd = newer(), _command()
     if latest is None or cmd is None or mode() != "auto" or _within_a_day(_state(), _tried()):
         return
@@ -145,28 +136,26 @@ def install() -> None:
 
 
 def _install(latest: str, cmd: list[str], lock: int) -> None:
-    log = auth.home() / "update.log"
     # `python -m pip` must not import from the working directory or PYTHONPATH.
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     if cmd[:3] == [sys.executable, "-m", "pip"]:
-        from freehand.runtime import pylaunch
         cmd = pylaunch.module_command("pip", *cmd[3:])
     try:
         if not _claim(_tried()):
             return
         if not shutil.which(cmd[0]):
             raise FileNotFoundError(f"{cmd[0]} is not on PATH")
-        with open(log, "wb") as out:
-            process = subprocess.Popen([sys.executable, "-I", "-c", GUARD, str(installation.LIMIT_S), *cmd],
-                                       cwd=auth.home(), env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                       stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock,))
+        os.set_inheritable(lock, True)
+        program = Path(__file__).with_name("installer.py")
+        _become([sys.executable, "-I", str(program), "wait", str(lock), str(installation.LIMIT_S), latest,
+                 str(auth.home() / "update.log"), *cmd], env)
     except OSError as exc:
-        print(f"Freehand {latest} was not installed ({exc}). Run: {' '.join(cmd)}")
-        return
-    try:
-        print(f"Installing Freehand {latest} · Ctrl-C stops waiting for it", flush=True)
-        code = process.wait()
-    except KeyboardInterrupt:                        # its own session: the installer does not get the Ctrl-C
-        print(f"The update goes on in the background · log: {log}")
-        return
-    print("The update finished" if code == 0 else f"The update failed (exit {code})", f"· log: {log}")
+        print(f"Freehand {latest} was not installed ({exc}). Run: freehand update")
+
+
+def _become(argv: list[str], env: dict[str, str]) -> None:
+    """End this process here, all its threads included, and run *argv* in its place."""
+    atexit._run_exitfuncs()                          # exec skips them, and one stops the Copilot adapter
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execve(argv[0], argv, env)

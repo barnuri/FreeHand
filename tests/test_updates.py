@@ -6,6 +6,7 @@ import errno
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -31,11 +32,21 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.setattr(updates, "INDEX", index.as_uri())
     monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["uv", "tool", "upgrade", cli.DIST])
     monkeypatch.setattr(installation, "folder", lambda: tmp_path)
+    monkeypatch.setattr(updates, "_become", become)
 
     def publish(version):
         index.write_text(json.dumps({"info": {"version": version}}), encoding="utf-8")
     publish(NEWER)
     return publish
+
+
+def become(argv, env, interrupt=False):
+    """For updates._become, which would end pytest: the same program, with the same lock, as a child."""
+    process = subprocess.Popen(argv, env=env, close_fds=False, stdout=subprocess.PIPE, text=True)
+    first = process.stdout.readline()
+    if interrupt:
+        process.send_signal(signal.SIGINT)
+    print(first + process.communicate(timeout=60)[0], end="")
 
 
 def configure(**settings):
@@ -140,12 +151,8 @@ def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed,
     installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
     configure(auto_update=True)
     check()
-
-    def interrupt(process, *args, **kwargs):
-        raise KeyboardInterrupt
-    with monkeypatch.context() as m:
-        m.setattr(updates.subprocess.Popen, "wait", interrupt)
-        updates.install()
+    monkeypatch.setattr(updates, "_become", lambda argv, env: become(argv, env, interrupt=True))
+    updates.install()
     assert "goes on in the background" in capsys.readouterr().out
     wait_until(lambda: "installed" in (isolated_home / "update.log").read_text(), what="the installer")
 
@@ -180,15 +187,47 @@ def test_a_freehand_started_during_an_update_waits_and_starts_over(installed, is
     installer(tmp_path, monkeypatch, f"import time; time.sleep(2); open({str(done)!r}, 'w').close()")
     configure(auto_update=True)
     check()
-
-    def interrupt(process, *args, **kwargs):
-        raise KeyboardInterrupt
-    with monkeypatch.context() as m:                         # the session is gone; only the installer holds the lock
-        m.setattr(updates.subprocess.Popen, "wait", interrupt)
-        updates.install()
+    # the session is gone; only the installer holds the lock
+    monkeypatch.setattr(updates, "_become", lambda argv, env: become(argv, env, interrupt=True))
+    updates.install()
     out, err = another_freehand(tmp_path, f"print(pathlib.Path({str(done)!r}).exists())").communicate(timeout=30)
     assert out.split() == ["True"]
     assert err.count("Freehand is being updated") == 1
+
+
+def test_nothing_of_the_session_still_runs_while_its_files_are_replaced(isolated_home, tmp_path):
+    beat, closed, seen = tmp_path / "beat", tmp_path / "closed", tmp_path / "seen"
+    script = tmp_path / "installer.py"
+    script.write_text(f"""
+import os, time
+before = os.path.getsize({str(beat)!r})
+time.sleep(0.5)
+open({str(seen)!r}, "w").write(f"{{os.path.getsize({str(beat)!r}) - before}} {{os.path.exists({str(closed)!r})}}")
+""", encoding="utf-8")
+    code = f"""
+import atexit, pathlib, sys, threading, time
+from freehand import cli, installation, updates
+installation.folder = lambda: pathlib.Path({str(tmp_path)!r})
+cli.update_command = lambda prefix, package: [sys.executable, {str(script)!r}]
+installation.use()
+def work():
+    while True:
+        open({str(beat)!r}, "a").write("x")
+        time.sleep(0.01)
+threading.Thread(target=work, daemon=True).start()
+atexit.register(lambda: open({str(closed)!r}, "w").close())
+time.sleep(0.2)
+print("session")
+updates.install()
+"""
+    configure(auto_update=True)
+    updates._save(latest=NEWER, checked=time.time())
+    env = {k: v for k, v in os.environ.items() if k != "FREEHAND_NO_UPDATE_CHECK"}
+    done = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
+    assert (done.returncode, done.stderr) == (0, "")
+    said = done.stdout.splitlines()
+    assert said[0] == "session" and "The update finished" in said[-1]
+    assert seen.read_text() == "0 True"                      # no thread wrote, and what runs at exit had run
 
 
 def test_installations_that_share_a_home_update_separately(installed, tmp_path, monkeypatch, capsys):
@@ -217,15 +256,16 @@ def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, a
         start.main()
 
 
-def test_a_freehand_started_while_its_files_are_missing_waits_for_them(tmp_path):
+@pytest.mark.parametrize("module", ["freehand", "freehand.cli"])
+def test_a_freehand_started_while_its_files_are_missing_waits_for_them(tmp_path, module):
     site = tmp_path / "site-packages"
     package, source = site / "freehand", Path(freehand.__file__).parent
     package.mkdir(parents=True)
-    for name in ("__init__.py", "__main__.py", "installation.py"):
+    for name in ("__init__.py", "__main__.py", "installation.py", "cli.py"):
         shutil.copy(source / name, package)
     lock = os.open(site, os.O_RDONLY)
     installation.fcntl.flock(lock, installation.fcntl.LOCK_EX)
-    process = subprocess.Popen([sys.executable, "-m", "freehand", "--version"], cwd=tmp_path, stdout=subprocess.PIPE,
+    process = subprocess.Popen([sys.executable, "-m", module, "--version"], cwd=tmp_path, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, env={**os.environ, "PYTHONPATH": str(site)})
     try:
         assert "Freehand is being updated" in process.stderr.readline()
@@ -346,6 +386,18 @@ def test_a_missing_installer_is_reported(installed, monkeypatch, capsys):
     check()
     updates.install()
     assert "was not installed" in capsys.readouterr().out
+
+
+def test_an_update_that_cannot_start_names_a_command_to_run(installed, monkeypatch, capsys):
+    def fail(argv, env):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+    monkeypatch.setattr(updates, "_become", fail)
+    monkeypatch.setattr(cli, "update_command", lambda prefix, package: [sys.executable, "-m", "pip", "--version"])
+    configure(auto_update=True)
+    check()
+    updates.install()
+    assert capsys.readouterr().out == (f"Freehand {NEWER} was not installed ([Errno {errno.ENOMEM}] Cannot allocate "
+                                       "memory). Run: freehand update\n")
 
 
 def test_the_terminal_shows_the_line_and_checks_at_start(installed, tmp_path):

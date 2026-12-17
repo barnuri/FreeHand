@@ -1,6 +1,10 @@
 """Command line entry point: the interactive session, headless runs and the subcommands."""
 from __future__ import annotations
 
+if __name__ == "__main__":           # `python -m freehand.cli` starts like the command, before the imports below
+    from freehand.__main__ import main as start
+    raise SystemExit(start())
+
 import argparse
 import contextlib
 import json
@@ -1380,6 +1384,3 @@ def main(argv: list[str] | None = None) -> int:
     if args.task is not None:
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
     return run_interactive(cwd, args, overrides)
-
-if __name__ == "__main__":
-    sys.exit(main())
