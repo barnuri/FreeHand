@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import freehand
-from freehand import __version__, cli, session
+from freehand import __version__, cli, installation, session
 from freehand.runtime import auth
 
 INDEX = f"https://pypi.org/pypi/{cli.DIST}/json"
@@ -29,7 +29,7 @@ def _version(text: Any) -> tuple[int, ...] | None:
 
 
 def _state() -> dict[str, Any]:
-    """What the last check and the last update left: {"checked": time, "latest": version, "tried": time}."""
+    """What the last check and the last updates left: {"checked": time, "latest": version, "tried <folder>": time}."""
     try:
         data = json.loads((auth.home() / "update.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -55,6 +55,11 @@ def _claim(key: str) -> bool:
             return False
         session._atomic_write_json(auth.home() / "update.json", {**state, key: time.time()})
         return True
+
+
+def _tried() -> str:
+    """The key of this installation's last update: several installations can share one home."""
+    return f"tried {installation.folder()}"
 
 
 def _command() -> list[str] | None:
@@ -101,27 +106,38 @@ def notice() -> str | None:
     latest, how = newer(), mode()
     if latest is None or how == "off":
         return None
-    if how == "auto" and not _within_a_day(_state(), "tried"):
+    if how == "auto" and not _within_a_day(_state(), _tried()):
         return f"Freehand {latest} is available and will be installed when this session ends"
     return f"Freehand {latest} is available: freehand update"
 
 
 def install() -> None:
     """With auto_update on, update and say how it went. Called once the session has ended: Freehand imports modules as
-    it needs them, so replacing its files under a session would mix two versions. It waits for the installer, because
-    a session started from the shell meanwhile would have the same problem."""
+    it needs them, so replacing its files under a run would mix two versions. Nothing is installed while another
+    Freehand runs from the same files, and one that starts meanwhile waits for the installer."""
     latest, cmd = newer(), _command()
-    if latest is None or cmd is None or mode() != "auto":
+    if latest is None or cmd is None or mode() != "auto" or _within_a_day(_state(), _tried()):
         return
+    lock = installation.replace()
+    if lock is None:
+        print(f"Freehand {latest} was not installed: another Freehand is using this installation")
+        return
+    try:
+        _install(latest, cmd, lock)
+    finally:
+        os.close(lock)
+
+
+def _install(latest: str, cmd: list[str], lock: int) -> None:
     log = auth.home() / "update.log"
     # `python -m pip` imports from the current directory and PYTHONPATH first, and a repository can hold a pip.py.
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     try:
-        if not _claim("tried"):
+        if not _claim(_tried()):
             return
         with open(log, "wb") as out:
             process = subprocess.Popen(cmd, cwd=auth.home(), env=env, stdin=subprocess.DEVNULL, stdout=out,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
+                                       stderr=subprocess.STDOUT, start_new_session=True, pass_fds=(lock,))
     except OSError as exc:
         print(f"Freehand {latest} was not installed ({exc}). Run: {' '.join(cmd)}")
         return

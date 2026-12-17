@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 import threading
 import time
 
 import pytest
 
-from freehand import __version__, cli, session, ui, updates
+from freehand import __version__, cli, installation, session, ui, updates
 from repl_driver import Driver, wait_until
 
 NEWER = "999.0.0"
@@ -22,6 +23,7 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.delenv("FREEHAND_NO_UPDATE_CHECK", raising=False)
     monkeypatch.setattr(updates, "INDEX", index.as_uri())
     monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["uv", "tool", "upgrade", cli.DIST])
+    monkeypatch.setattr(installation, "folder", lambda: tmp_path)
 
     def publish(version):
         index.write_text(json.dumps({"info": {"version": version}}), encoding="utf-8")
@@ -139,6 +141,73 @@ def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed,
         updates.install()
     assert "goes on in the background" in capsys.readouterr().out
     wait_until(lambda: "installed" in (isolated_home / "update.log").read_text(), what="the installer")
+
+
+def another_freehand(folder, then):
+    """A separate process that starts the way every command does, from the installation in *folder*."""
+    code = (f"import pathlib, sys; from freehand import installation; "
+            f"installation.folder = lambda: pathlib.Path({str(folder)!r}); installation.use(); {then}")
+    return subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+
+
+def test_nothing_is_installed_while_another_freehand_runs_from_the_same_files(installed, isolated_home, tmp_path,
+                                                                             monkeypatch, capsys):
+    installer(tmp_path, monkeypatch, "print('installed')")
+    configure(auto_update=True)
+    check()
+    other = another_freehand(tmp_path, "print('running', flush=True); sys.stdin.read()")
+    try:
+        assert other.stdout.readline().strip() == "running"
+        updates.install()
+        assert "another Freehand is using this installation" in capsys.readouterr().out
+        assert not (isolated_home / "update.log").exists()
+    finally:
+        other.communicate("")
+    updates.install()                                        # the day's turn was not spent on the refusal
+    assert "The update finished" in capsys.readouterr().out
+
+
+def test_a_freehand_started_during_an_update_waits_and_starts_over(installed, isolated_home, tmp_path, monkeypatch):
+    done = tmp_path / "done"
+    installer(tmp_path, monkeypatch, f"import time; time.sleep(2); open({str(done)!r}, 'w').close()")
+    configure(auto_update=True)
+    check()
+
+    def interrupt(process, *args, **kwargs):
+        raise KeyboardInterrupt
+    with monkeypatch.context() as m:                         # the session is gone; only the installer holds the lock
+        m.setattr(updates.subprocess.Popen, "wait", interrupt)
+        updates.install()
+    out, err = another_freehand(tmp_path, f"print(pathlib.Path({str(done)!r}).exists())").communicate(timeout=30)
+    assert out.split() == ["True"]
+    assert err.count("Freehand is being updated") == 1
+
+
+def test_installations_that_share_a_home_update_separately(installed, tmp_path, monkeypatch, capsys):
+    installer(tmp_path, monkeypatch, "")
+    configure(auto_update=True)
+    check()
+    updates.install()
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.setattr(installation, "folder", lambda: other)
+    assert "when this session ends" in updates.notice()
+    updates.install()
+    assert capsys.readouterr().out.count("The update finished") == 2
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["-p", "hello"], ["sessions"]])
+def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, argv):
+    class Started(Exception):
+        pass
+
+    def use():
+        raise Started
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    monkeypatch.setattr(installation, "use", use)
+    with pytest.raises(Started):
+        cli.main(argv)
 
 
 @pytest.mark.parametrize("route", ["directory", "PYTHONPATH"])
