@@ -365,8 +365,9 @@ standard input: `event`, `session`, `cwd`, and per event `message` (`pre_turn`),
 refuses too. The reason is what it wrote to standard error, or else to standard output.
 
 - `pre_turn` runs before your message is sent. A refusal shows you the reason; the message is not sent, nothing is
-  added to the session, and in the terminal and the browser it goes back to the input. Messages you send while a
-  turn runs join that turn and are not checked on their own.
+  added to the session, and in the terminal and the browser it goes back to the input, with its images and with
+  any follow-up you sent while the hook was deciding. An ACP client gets an error that carries the reason.
+  Messages you send while a turn runs join that turn and are not checked on their own.
 - `pre_bash` runs before each command of the model. A refusal returns the reason to the model as the command's result.
 - `pre_reply` runs when the model replies without a command, which would end the turn. A refusal keeps the turn
   going: the reason goes to the model as a harness note and the model is called again. It does so at most

@@ -195,6 +195,45 @@ def test_a_pre_turn_hook_refuses_a_message_before_anything_is_sent_or_recorded(t
         ("pre_turn", "something expensive", d.name), ("pre_turn", "something cheap", d.name)]
 
 
+def test_a_follow_up_sent_while_a_pre_turn_hook_runs_is_returned_with_the_refused_message(tmp_path):
+    import base64
+    from freehand import control
+    session.save_setting("hooks", {"pre_turn": [hook_script(
+        tmp_path, "budget", "if 'expensive' in ev['message']:\n    time.sleep(1.5)\n"
+                            "    print('over budget', file=sys.stderr)\n    sys.exit(3)")]})
+    srv = FakeResponses([[say("cheap answer")]])
+    work = tmp_path / "project"
+    work.mkdir()
+    first, second = b"\x89PNG\r\n\x1a\nfirst", b"\x89PNG\r\n\x1a\nsecond"
+    try:
+        session.save_setting("api_base", srv.url)
+        d = session.create(work, interactive=True)
+        c = control.Controller(d, work)
+        assert c.send("something expensive", [("one.png", first)]) == "started"
+        deadline = time.monotonic() + 20
+        while not hook_events(tmp_path):                             # the hook has the first message and is deciding
+            assert time.monotonic() < deadline, "the pre_turn hook did not start"
+            time.sleep(.02)
+        assert c.send("and look at this", [("two.png", second)]) == "queued"
+        c.worker.join(30)
+        assert srv.requests == []
+        refused = [e for e in c.buffer if e.get("type") == "turn_end"][-1]
+        assert refused["not_sent"] == refused["give_back"] == ["something expensive", "and look at this"]
+        assert [base64.b64decode(i["data"]) for i in refused["returned_images"]] == [first, second]
+        assert refused["returned_images"][0]["name"] == "one.png"
+        assert c.state()["queued"] == [] and c.agent.take_pending() == []
+        assert c.messages() == [] and not c.agent.items and not (d / "images").exists()
+        assert c.send("something cheap") == "started"
+        c.worker.join(30)
+    finally:
+        srv.close()
+    assert len(srv.requests) == 1                                    # the next request holds only the new message
+    users = [i for i in srv.requests[0]["input"] if i.get("role") == "user"]
+    parts = [p for i in users for p in i["content"]]
+    assert [p["type"] for p in parts] == ["input_text"] and parts[0]["text"].endswith("something cheap")
+    assert "and look at this" not in parts[0]["text"] and "something expensive" not in parts[0]["text"]
+
+
 def test_a_pre_turn_hook_refuses_a_headless_task_and_leaves_no_session(tmp_path, monkeypatch, capsys):
     session.save_setting("hooks", {"pre_turn": [hook_script(tmp_path, "licence", "print('no licence'); sys.exit(1)")]})
     srv = FakeResponses([[say("never")]])
