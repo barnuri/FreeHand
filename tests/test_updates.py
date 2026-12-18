@@ -420,8 +420,8 @@ def test_an_update_that_failed_is_tried_again_the_next_day(installed, tmp_path, 
     updates.install()
     assert capsys.readouterr().out == ""
     assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
-    now = time.time()
-    monkeypatch.setattr(updates.time, "time", lambda: now + updates.DAY_S + 1)
+    old = time.time() - updates.DAY_S - 1
+    os.utime(updates._tried(), (old, old))
     updates.install()
     assert "The update failed" in capsys.readouterr().out
 
