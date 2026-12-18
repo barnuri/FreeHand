@@ -360,18 +360,21 @@ latest release. When there is a newer one, the next session opens with a line th
 Freehand 0.1.6 is available: freehand update
 ```
 
-`"auto_update": true` in `~/.freehand/config.json` runs the same command for you when the session ends, and the shell
+`"auto_update": true` in `~/.freehand/config.json` runs the update for you when the session ends, and the shell
 comes back once it has finished. Ctrl-C stops waiting and leaves it running in the background. Its output is in
-`~/.freehand/update.log`; an update that failed is tried again a day later. One that has not finished after 10 minutes
-is stopped; if Freehand no longer starts after that, install it again. Nothing is installed while another Freehand
-runs from the same installation, such as a second terminal, a `freehand -p` run or a `freehand web` server; the
-next session to end with none running does it. A Freehand started during an automatic update waits for it to finish.
-Where the file system cannot lock the installation's folder, nothing is installed and Freehand says so.
-`"auto_update": false`, or `FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
+`~/.freehand/update-<id>.log`, where `<id>` names the installation because installations can share a home; an update
+that failed is tried again a day later. One that has not finished after 10 minutes is stopped; if Freehand no longer
+starts after that, install it again. Nothing is installed while another Freehand runs from the same installation, such
+as a second terminal, a `freehand -p` run or a `freehand web` server; the next session to end with none running does
+it. A Freehand started during an automatic update waits for it to finish. Where the file system cannot lock the
+installation's folder, nothing is installed and Freehand says so. `"auto_update": false`, or
+`FREEHAND_NO_UPDATE_CHECK=1`, turns the check off as well.
 
-The release on PyPI decides when to update, and the way Freehand was installed decides what you get. An installation
-from the GitHub source, which is what `install.sh` makes, and any installation made with pip move to the newest commit
-on `main`, as they do with `freehand update`. One installed from PyPI with uv or pipx moves to the newest release.
+The release on PyPI decides when to update. Automatic updates install only published releases: an installation
+from PyPI with uv or pipx upgrades to the newest PyPI release, and an installation made with pip installs
+`freehand-ai==<latest>` from PyPI without force-reinstalling its dependencies. A uv or pipx installation that
+follows a Git source, such as the one `install.sh` makes, is only notified (`Freehand ... is available: freehand
+update`); `freehand update` still moves those installations to the newest commit on `main`.
 
 Headless runs (`freehand -p`) never check or update, and neither does a source checkout. A repository cannot change the
 setting.

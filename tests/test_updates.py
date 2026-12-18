@@ -17,7 +17,7 @@ import pytest
 
 import freehand
 from freehand import __main__ as start
-from freehand import __version__, cli, installation, session, ui, updates
+from freehand import __version__, cli, installation, mcp, session, ui, updates
 from repl_driver import Driver, wait_until
 
 NEWER = "999.0.0"
@@ -29,7 +29,8 @@ def installed(tmp_path, monkeypatch):
     index = tmp_path / "index.json"
     monkeypatch.delenv("FREEHAND_NO_UPDATE_CHECK", raising=False)
     monkeypatch.setattr(updates, "INDEX", index.as_uri())
-    monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["uv", "tool", "upgrade", cli.DIST])
+    monkeypatch.setattr(cli, "update_command",
+                        lambda prefix, package, release=None: ["uv", "tool", "upgrade", cli.DIST])
     monkeypatch.setattr(installation, "folder", lambda: tmp_path)
     monkeypatch.setattr(updates, "_become", become)
 
@@ -63,7 +64,15 @@ def check():
 def installer(tmp_path, monkeypatch, body):
     script = tmp_path / "installer.py"
     script.write_text(body, encoding="utf-8")
-    monkeypatch.setattr(cli, "update_command", lambda prefix, package: [sys.executable, str(script)])
+    monkeypatch.setattr(cli, "update_command", lambda prefix, package, release=None: [sys.executable, str(script)])
+
+
+def _daemon_answers(sock) -> bool:
+    try:
+        mcp._sock_call(sock, {"op": "ping"}, timeout=1.0)
+        return True
+    except Exception:
+        return False
 
 
 def test_a_newer_release_is_named_with_the_command_that_installs_it(installed):
@@ -117,7 +126,7 @@ def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypat
     if how == "variable":
         monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")
     if how == "checkout":
-        monkeypatch.setattr(cli, "update_command", lambda prefix, package: None)
+        monkeypatch.setattr(cli, "update_command", lambda prefix, package, release=None: None)
     monkeypatch.setattr(updates, "DAY_S", 0)
     assert not check()
     assert updates.notice() is None
@@ -134,6 +143,45 @@ def test_only_true_installs(installed, capsys, settings):
     assert capsys.readouterr().out == ""
 
 
+def test_an_installation_that_follows_a_source_is_only_notified(installed, monkeypatch, capsys):
+    def command(prefix, package, release=None):
+        return None if release is not None else ["uv", "tool", "upgrade", cli.DIST]
+    monkeypatch.setattr(cli, "update_command", command)
+    configure(auto_update=True)
+    check()
+    assert updates.mode() == "notify"
+    assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
+    updates.install()
+    assert capsys.readouterr().out == ""
+
+
+def test_a_relative_freehand_home_runs_the_update(installed, tmp_path, monkeypatch):
+    installer(tmp_path, monkeypatch, "print('installed')")
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("FREEHAND_HOME", ".")
+    configure(auto_update=True)
+    check()
+    updates.install()
+    log = updates._log().resolve()
+    assert log.parent == project.resolve() and log.read_text().strip() == "installed"
+
+
+def test_an_automatic_update_asks_for_the_advertised_release(installed, tmp_path, monkeypatch, capsys):
+    releases = []
+
+    def command(prefix, package, release=None):
+        releases.append(release)
+        return [sys.executable, "-c", "print('installed')"]
+    monkeypatch.setattr(cli, "update_command", command)
+    configure(auto_update=True)
+    check()
+    updates.install()
+    assert releases[-1] == NEWER and updates._log().read_text().strip() == "installed"
+    assert "The update finished" in capsys.readouterr().out
+
+
 def test_auto_update_has_finished_when_the_shell_is_back(installed, isolated_home, tmp_path, monkeypatch, capsys):
     # a session started while files are being replaced could load a mixture of versions
     installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
@@ -141,7 +189,7 @@ def test_auto_update_has_finished_when_the_shell_is_back(installed, isolated_hom
     check()
     assert "when this session ends" in updates.notice()
     updates.install()
-    assert (isolated_home / "update.log").read_text().strip() == "installed"
+    assert updates._log().read_text().strip() == "installed"
     said = capsys.readouterr().out
     assert f"Installing Freehand {NEWER}" in said and "The update finished" in said
 
@@ -154,7 +202,36 @@ def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed,
     monkeypatch.setattr(updates, "_become", lambda argv, env: become(argv, env, interrupt=True))
     updates.install()
     assert "goes on in the background" in capsys.readouterr().out
-    wait_until(lambda: "installed" in (isolated_home / "update.log").read_text(), what="the installer")
+    wait_until(lambda: "installed" in updates._log().read_text(), what="the installer")
+
+
+def test_a_suspended_waiter_does_not_hold_the_installation_lock(tmp_path):
+    started, release = tmp_path / "started", tmp_path / "release"
+    body = (f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\n"
+            f"while not pathlib.Path({str(release)!r}).exists():\n    time.sleep(0.02)\n")
+    process = ending_session(tmp_path, body, "")
+    try:
+        wait_until(started.exists, what="the installer to start")
+        os.kill(process.pid, signal.SIGSTOP)
+        release.touch()
+        deadline = time.time() + 10
+        while True:
+            fd = os.open(tmp_path, os.O_RDONLY)
+            try:
+                installation.fcntl.flock(fd, installation.fcntl.LOCK_EX | installation.fcntl.LOCK_NB)
+                installation.fcntl.flock(fd, installation.fcntl.LOCK_UN)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    pytest.fail("the suspended waiter still holds the installation lock")
+                time.sleep(0.05)
+            finally:
+                os.close(fd)
+    finally:
+        if process.poll() is None:
+            os.kill(process.pid, signal.SIGCONT)
+            process.kill()
+            process.wait(timeout=10)
 
 
 def another_freehand(folder, then):
@@ -175,7 +252,7 @@ def test_nothing_is_installed_while_another_freehand_runs_from_the_same_files(in
         assert other.stdout.readline().strip() == "running"
         updates.install()
         assert "another Freehand is using this installation" in capsys.readouterr().out
-        assert not (isolated_home / "update.log").exists()
+        assert not updates._log().exists()
     finally:
         other.communicate("")
     updates.install()                                        # the day's turn was not spent on the refusal
@@ -203,7 +280,7 @@ def ending_session(tmp_path, installer_body, before_the_end):
 import atexit, pathlib, subprocess, sys, threading, time
 from freehand import cli, installation, updates
 installation.folder = lambda: pathlib.Path({str(tmp_path)!r})
-cli.update_command = lambda prefix, package: [sys.executable, {str(script)!r}]
+cli.update_command = lambda prefix, package, release=None: [sys.executable, {str(script)!r}]
 installation.use()
 {before_the_end}
 updates.install()
@@ -264,16 +341,21 @@ atexit.register(closing)
 
 
 def test_installations_that_share_a_home_update_separately(installed, tmp_path, monkeypatch, capsys):
-    installer(tmp_path, monkeypatch, "")
+    installer(tmp_path, monkeypatch, "print('installed')")
     configure(auto_update=True)
     check()
+    first = updates._log()
     updates.install()
     other = tmp_path / "other"
     other.mkdir()
     monkeypatch.setattr(installation, "folder", lambda: other)
-    assert "when this session ends" in updates.notice()
+    second = updates._log()
+    assert first != second and "when this session ends" in updates.notice()
     updates.install()
-    assert capsys.readouterr().out.count("The update finished") == 2
+    said = capsys.readouterr().out
+    assert said.count("The update finished") == 2
+    assert str(first) in said and str(second) in said
+    assert first.read_text().strip() == second.read_text().strip() == "installed"
 
 
 @pytest.mark.parametrize("argv", [["--version"], ["-p", "hello"], ["sessions"]])
@@ -287,6 +369,26 @@ def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, a
     monkeypatch.setattr(installation, "use", use)
     with pytest.raises(Started):
         start.main()
+
+
+def test_installation_use_is_idempotent(tmp_path, monkeypatch):
+    opened = []
+
+    def open_():
+        fd = os.open(tmp_path, os.O_RDONLY)
+        opened.append(fd)
+        return fd
+
+    monkeypatch.setattr(installation, "folder", lambda: tmp_path)
+    monkeypatch.setattr(installation, "_shared", None)
+    monkeypatch.setattr(installation, "_open", open_)
+    try:
+        installation.use()
+        installation.use()
+        assert opened == [installation._shared]
+    finally:
+        for fd in opened:
+            os.close(fd)
 
 
 @pytest.mark.parametrize("module", ["freehand", "freehand.cli"])
@@ -319,7 +421,7 @@ def test_an_installer_that_hangs_is_stopped_and_lets_freehand_start(installed, i
     check()
     updates.install()
     assert "The update failed" in capsys.readouterr().out
-    assert "Stopped" in (isolated_home / "update.log").read_text()
+    assert "Stopped" in updates._log().read_text()
     out, err = another_freehand(tmp_path, "print('running')").communicate(timeout=30)
     assert (out.strip(), err) == ("running", "")
     size = beat.stat().st_size
@@ -342,7 +444,7 @@ def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_h
     updates.install()
     said = capsys.readouterr().out
     assert reason in said and "freehand update" in said and "another Freehand" not in said
-    assert not (isolated_home / "update.log").exists()
+    assert not updates._log().exists()
     updates.install()
     assert capsys.readouterr().out == ""                     # said once a day
 
@@ -356,12 +458,100 @@ def test_the_installer_never_imports_from_the_project(installed, isolated_home, 
         monkeypatch.chdir(project)
     else:
         monkeypatch.setenv("PYTHONPATH", str(project))
-    monkeypatch.setattr(cli, "update_command", lambda prefix, package: [sys.executable, "-m", "pip", "--version"])
+    monkeypatch.setattr(cli, "update_command",
+                        lambda prefix, package, release=None: [sys.executable, "-m", "pip", "--version"])
     configure(auto_update=True)
     check()
     updates.install()
-    log = (isolated_home / "update.log").read_text()
+    log = updates._log().read_text()
     assert log.strip() and "repository code ran" not in log
+
+
+def test_the_installer_is_not_resolved_from_the_project(installed, tmp_path, monkeypatch, capsys):
+    project, trusted = tmp_path / "project", tmp_path / "trusted"
+    project_bin = project / "bin"
+    project_bin.mkdir(parents=True)
+    trusted.mkdir()
+    marker = tmp_path / "ran"
+    for folder in (project, project_bin):
+        fake = folder / "uv"
+        fake.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        fake.chmod(0o755)
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(project_bin)]))
+    configure(auto_update=True)
+    check()
+    updates.install()
+    assert "uv is not on PATH" in capsys.readouterr().out and not marker.exists()
+    real = trusted / "uv"
+    real.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    real.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(project), str(project_bin), str(trusted)]))
+    assert updates._trusted_which("uv") == str(real)
+    assert updates._trusted_which("./uv") is None
+
+
+def test_an_idle_mcp_daemon_does_not_keep_an_update_waiting(installed, tmp_path, monkeypatch, capsys):
+    installer(tmp_path, monkeypatch, "print('installed')")
+    server = tmp_path / "mcp_server.py"
+    server.write_text(
+        "import json, sys\n"
+        "for line in sys.stdin:\n"
+        "    m = json.loads(line)\n"
+        "    if 'id' in m:\n"
+        "        r = {'protocolVersion': '2025-06-18', 'capabilities': {'tools': {}}}\n"
+        "        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}) + '\\n')\n"
+        "        sys.stdout.flush()\n", encoding="utf-8")
+    spec = {"command": sys.executable, "args": [str(server)]}
+    daemon = tmp_path / "daemon.py"
+    daemon.write_text(f"from pathlib import Path\nfrom freehand import installation, mcp\n"
+                      f"installation.folder = lambda: Path({str(tmp_path)!r})\n"
+                      f"installation.use()\nmcp.serve_daemon('update-test', {spec!r}, 300.0)\n",
+                      encoding="utf-8")
+    process = subprocess.Popen([sys.executable, str(daemon)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True)
+    try:
+        sock = mcp._socket_path("update-test", spec)
+        wait_until(lambda: sock.exists() and _daemon_answers(sock), what="the daemon")
+        configure(auto_update=True)
+        check()
+        updates.install()
+        assert "The update finished" in capsys.readouterr().out
+        assert updates._log().read_text().strip() == "installed"
+        assert process.wait(timeout=10) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
+
+
+def test_an_active_mcp_daemon_keeps_the_installation_locked(installed, isolated_home, tmp_path, monkeypatch,
+                                                          capsys):
+    installer(tmp_path, monkeypatch, "print('installed')")
+    ready = tmp_path / "ready"
+    daemon = tmp_path / "active_daemon.py"
+    daemon.write_text(f"import socket, time\nfrom pathlib import Path\n"
+                      f"from freehand import installation, mcp\n"
+                      f"installation.folder = lambda: Path({str(tmp_path)!r})\n"
+                      f"installation.use()\npath = mcp._socket_path('active', {{'command': 'x'}})\n"
+                      f"srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                      f"srv.bind(str(path))\nsrv.listen(4)\nPath({str(ready)!r}).write_text('ready')\n"
+                      f"conn, _ = srv.accept()\ntime.sleep(30)\n", encoding="utf-8")
+    process = subprocess.Popen([sys.executable, str(daemon)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True)
+    try:
+        wait_until(ready.exists, what="the daemon")
+        configure(auto_update=True)
+        check()
+        updates.install()
+        assert "another Freehand is using this installation" in capsys.readouterr().out
+        assert updates._log().exists() is False
+        sock = mcp._socket_path("active", {"command": "x"})
+        assert process.poll() is None and sock.exists()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=10)
 
 
 @pytest.fixture
@@ -427,7 +617,8 @@ def test_an_update_that_failed_is_tried_again_the_next_day(installed, tmp_path, 
 
 
 def test_a_missing_installer_is_reported(installed, monkeypatch, capsys):
-    monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["freehand-no-such-installer"])
+    monkeypatch.setattr(cli, "update_command",
+                        lambda prefix, package, release=None: ["freehand-no-such-installer"])
     configure(auto_update=True)
     check()
     updates.install()
@@ -438,7 +629,8 @@ def test_an_update_that_cannot_start_names_a_command_to_run(installed, monkeypat
     def fail(argv, env):
         raise OSError(errno.ENOMEM, "Cannot allocate memory")
     monkeypatch.setattr(updates, "_become", fail)
-    monkeypatch.setattr(cli, "update_command", lambda prefix, package: [sys.executable, "-m", "pip", "--version"])
+    monkeypatch.setattr(cli, "update_command",
+                        lambda prefix, package, release=None: [sys.executable, "-m", "pip", "--version"])
     configure(auto_update=True)
     check()
     updates.install()

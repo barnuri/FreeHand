@@ -58,10 +58,18 @@ def _claim_check() -> bool:
         return True
 
 
+def _installation_id() -> str:
+    return hashlib.sha256(os.fsencode(str(installation.folder()))).hexdigest()[:16]
+
+
 def _tried() -> Path:
     """Touched when an update of this installation is tried: several installations can share one home."""
-    name = hashlib.sha256(os.fsencode(str(installation.folder()))).hexdigest()[:16]
-    return auth.home() / f"update-{name}.tried"
+    return auth.home() / f"update-{_installation_id()}.tried"
+
+
+def _log() -> Path:
+    """This installation's last automatic update log: several installations can share one home."""
+    return auth.home() / f"update-{_installation_id()}.log"
 
 
 def _tried_today() -> bool:
@@ -71,16 +79,19 @@ def _tried_today() -> bool:
         return False
 
 
-def _command() -> list[str] | None:
-    return cli.update_command(Path(sys.prefix), Path(freehand.__file__))
+def _command(release: str | None = None) -> list[str] | None:
+    return cli.update_command(Path(sys.prefix), Path(freehand.__file__), release)
 
 
 def mode() -> str:
-    """"auto", "notify" or "off". A source checkout and the desktop app's bundle are not updated from here."""
+    """"auto", "notify" or "off". A source checkout and the desktop app's bundle are not updated from here; an
+    installation that follows a source is notified but not updated automatically."""
     setting = session.load_settings().get("auto_update")
     if setting is False or os.environ.get("FREEHAND_NO_UPDATE_CHECK") or _command() is None:
         return "off"
-    return "auto" if setting is True else "notify"
+    if setting is True and _command(newer() or "0") is not None:
+        return "auto"
+    return "notify"
 
 
 def newer() -> str | None:
@@ -120,20 +131,54 @@ def notice() -> str | None:
     return f"Freehand {latest} is available: freehand update"
 
 
+def _trusted_entry(entry: str, cwd: str) -> bool:
+    """An absolute PATH entry that is neither the current folder nor inside it."""
+    if not entry or not os.path.isabs(entry):
+        return False
+    absolute = os.path.abspath(entry)
+    real = os.path.realpath(entry)
+    if absolute == cwd or real == cwd:
+        return False
+    if cwd == os.path.abspath(os.sep):
+        return True
+    for path in (absolute, real):
+        try:
+            if os.path.commonpath([cwd, path]) == cwd:
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def _trusted_which(name: str) -> str | None:
+    """Resolve an installer command from absolute PATH entries outside the current folder."""
+    if os.path.isabs(name):
+        return shutil.which(name)
+    if not name or os.path.basename(name) != name:
+        return None
+    raw = os.environ.get("PATH", os.defpath)
+    cwd = os.path.realpath(os.getcwd())
+    trusted = [entry for entry in raw.split(os.pathsep) if _trusted_entry(entry, cwd)]
+    return shutil.which(name, path=os.pathsep.join(trusted)) if trusted else None
+
+
 def install() -> None:
     """With auto_update on, update and say how it went. Called once the session has ended, and does not return when
     there is something to install: Freehand imports modules as it needs them, so replacing its files under a run, or
     under a thread the session left behind, would mix two versions. Nothing is installed while another Freehand runs
     from the same files, and one that starts meanwhile waits for the installer."""
-    latest, cmd = newer(), _command()
-    if latest is None or cmd is None or mode() != "auto" or _tried_today():
+    latest = newer()
+    if latest is None or mode() != "auto" or _tried_today():
+        return
+    cmd = _command(latest)
+    if cmd is None:
         return
     # `python -m pip` must not import from the working directory or PYTHONPATH.
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     if cmd[:3] == [sys.executable, "-m", "pip"]:
         cmd = pylaunch.module_command("pip", *cmd[3:])
     try:
-        executable = shutil.which(cmd[0])
+        executable = _trusted_which(cmd[0])
         if executable is None:
             raise FileNotFoundError(f"{cmd[0]} is not on PATH")
         cmd[0] = os.path.abspath(executable)
@@ -141,7 +186,7 @@ def install() -> None:
         os.set_inheritable(lock, True)
         program = Path(__file__).with_name("installer.py")
         _become([sys.executable, "-I", str(program), "wait", str(lock), str(installation.LIMIT_S), latest,
-                 str(_tried()), str(auth.home() / "update.log"), *cmd], env)
+                 str(_tried()), str(_log()), str(auth.home()), *cmd], env)
     except OSError as exc:
         _tried().touch()
         print(f"Freehand {latest} was not installed ({exc}). Run: freehand update")

@@ -36,6 +36,8 @@ def use() -> None:
     """Keep automatic updates away while this process runs. During one, wait for it and then start over, because
     modules imported before the wait can be of the old version."""
     global _shared
+    if _shared is not None:
+        return
     try:
         fd = _open()
     except OSError:
