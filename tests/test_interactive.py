@@ -469,3 +469,16 @@ def test_instruction_fallbacks_setting_turns_claude_md_off(tmp_path):
     assert [f.name for f in session.project_files(tmp_path)] == ["RULES.md"]
     (tmp_path / "AGENTS.md").write_text("a")
     assert [f.name for f in session.project_files(tmp_path)] == ["AGENTS.md"]
+
+
+def test_instruction_fallbacks_ignores_paths_hidden_names_and_duplicates(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (tmp_path / "OUTSIDE.md").write_text("x")
+    (sub / ".hidden.md").write_text("x")
+    (sub / "RULES.md").write_text("r")
+    bad = ["../OUTSIDE.md", "sub/RULES.md", str(tmp_path / "OUTSIDE.md"), "..", ".", ".hidden.md", "a\\b.md", 3, ""]
+    session.save_setting("instruction_fallbacks", bad)
+    assert session.project_files(sub) == []
+    session.save_setting("instruction_fallbacks", [*bad, "RULES.md", "RULES.md"])
+    assert [f.name for f in session.project_files(sub)] == ["RULES.md"]
