@@ -7,7 +7,9 @@ import os
 import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from prompt_toolkit.input import create_pipe_input
@@ -224,6 +226,17 @@ def test_interactive_lifecycle_states_blocked_error_abort_and_clear(tmp_path, mo
             assert decode_osc7501(out.writes[-1]) == {"state": "clear", "app": "freehand"}
     finally:
         srv.close()
+
+
+def test_busy_resume_reports_error_and_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FREEHAND_PROGRAM_STATUS", "1")
+    directory = session.create(tmp_path, interactive=True)
+    tty = FakeTtyIO()
+    busy = ui.SessionBusy("private diagnostic")
+    with patch.object(ui.Agent, "start", autospec=True, side_effect=busy), pytest.raises(ui.SessionBusy) as caught:
+        ui.run_headless(directory, console=Console(file=tty), message="continue")
+    assert caught.value is busy
+    assert tty.getvalue() == program_status.format_report("working") + program_status.format_report("error")
 
 
 def test_headless_emits_only_on_tty_stderr(tmp_path, monkeypatch):

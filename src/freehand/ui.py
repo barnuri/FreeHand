@@ -3394,10 +3394,9 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     workdir = Path((saved_cfg.get("workdir") if isinstance(saved_cfg, dict) else None) or Path.cwd())
     hooks.attach(agent, session_dir, workdir)
     status_tty = console.file if program_status.stream_is_tty(console.file) else None
-    pstatus = program_status.ProgramStatus(stream=status_tty)
     if status_tty is not None:
         program_status.probe_tty()
-        pstatus = program_status.ProgramStatus(stream=status_tty)
+    pstatus = program_status.ProgramStatus(stream=status_tty)
     renderer: Any = (JsonEvents(json_out) if json_out is not None else
                      Renderer(console, workdir=workdir,
                               theme=session.load_settings().get("theme")))
@@ -3443,6 +3442,10 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
         if not tidied:
             stopped()
         return 130, ""
+    except (OSError, RuntimeError, ValueError):
+        # The CLI handles the diagnostic. Keep exception text out of terminal metadata.
+        pstatus.report("error")
+        raise
     if rc == 0:
         pstatus.report("done")
     else:
