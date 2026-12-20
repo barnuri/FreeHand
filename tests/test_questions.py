@@ -46,6 +46,64 @@ def test_invalid_questions_never_reach_the_person(tmp_path, items):
         agent.request_user_input({"questions": [CHOICE], "answers": ["Grid"]})
 
 
+def test_opencode_question_batch_accepts_labels_and_custom_answers_once():
+    multi = {key: value for key, value in MULTI.items() if key != "multiSelect"}
+    multi["multiple"] = True
+    request = questions.Request({"questions": [CHOICE, multi]})
+    assert request.questions == [CHOICE, MULTI]
+    assert "multiple" in multi
+    for bad in (["Daily", "Daily"], ["Monthly", "Yearly"], [1], [" "]):
+        with pytest.raises(ValueError):
+            request.answer("submit", [["Grid"], bad])
+        assert not request.done.is_set()
+    request.answer("submit", [["Grid"], ["Weekly", "Daily", "Yearly"]])
+    assert "Selected preview:\n[A] [B]" in request.result
+    assert "Weekly, Daily, Yearly" in request.result
+    with pytest.raises(ValueError, match="closed"):
+        request.answer("submit", [["Grid"], ["Weekly"]])
+
+
+def test_opencode_question_rejects_conflicting_flags_and_single_choice_overflow():
+    with pytest.raises(ValueError, match="only one"):
+        questions.Request({"questions": [{**MULTI, "multiple": False}]})
+    request = questions.Request({"questions": [CHOICE]})
+    with pytest.raises(ValueError, match="selection limit"):
+        request.answer("submit", [["Grid", "custom"]])
+
+
+def test_headless_question_cannot_block_even_with_an_attached_interface(tmp_path):
+    agent = Agent(tmp_path)
+    agent.on_question = lambda request: pytest.fail("headless question was shown")
+    agent._interactive = False
+    assert [spec["name"] for spec in agent.tools] == ["bash"]
+    assert "description" not in agent.tools[0]["parameters"]["properties"]
+    assert "requires an interactive interface" in agent.request_user_input({"questions": [CHOICE]})
+
+
+def test_web_opencode_label_batch_resumes_the_same_turn(tmp_path, client):
+    multi = {"header": "Reports", "question": "Which reports?", "options": MULTI["options"], "multiple": True}
+    srv = FakeResponses([[ask(CHOICE, multi)], [say("Received.")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        session.set_trust(tmp_path, True)
+        sid = client.request("/api/sessions", {})[1]["id"]
+        url = f"/api/sessions/{sid}"
+        seen = []
+        client.events(sid, seen)
+        assert client.request(url + "/message", {"text": "ask"})[0] == 200
+        wait_until(lambda: any(e["type"] == "question" for e in seen), timeout=6)
+        pending = client.request(url)[1]["state"]["question"]
+        assert pending["questions"] == [CHOICE, MULTI]
+        body = {"id": pending["id"], "action": "submit", "answers": [["Grid"], ["Daily", "Weekly"]]}
+        assert client.request(url + "/answer", {**body, "id": "old"})[0] == 409
+        assert client.request(url + "/answer", body)[0] == 200
+        wait_until(lambda: any(e["type"] == "idle" for e in seen))
+        assert len(srv.requests) == 2
+        assert "Grid" in result(srv) and "Daily, Weekly" in result(srv)
+    finally:
+        srv.close()
+
+
 def test_web_answers_once_rejects_stale_and_invalid_batches_and_keeps_history(tmp_path, client):
     srv = FakeResponses([[ask(CHOICE, MULTI)], [say("Great.")]])
     try:

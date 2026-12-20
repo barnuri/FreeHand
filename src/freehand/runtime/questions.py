@@ -61,12 +61,40 @@ def validate(args: dict[str, Any]) -> None:
 
 class Request:
     def __init__(self, args: dict[str, Any]) -> None:
+        if isinstance(args.get("questions"), list):
+            args = {**args, "questions": [self._normalize(q) for q in args["questions"]]}
         validate(args)
         self.id = uuid.uuid4().hex
         self.questions = args["questions"]
         self.done = threading.Event()
         self.result = ""
         self.lock = threading.Lock()
+
+    @staticmethod
+    def _normalize(question: Any) -> Any:
+        if not isinstance(question, dict) or "multiple" not in question:
+            return question
+        if "multiSelect" in question:
+            raise ValueError("Specify only one of multiple and multiSelect.")
+        normalized = question.copy()
+        normalized["multiSelect"] = normalized.pop("multiple")
+        return normalized
+
+    @staticmethod
+    def _label_answer(options: list[dict[str, Any]], values: list[Any], index: int) -> dict[str, Any]:
+        positions = {option["label"]: n for n, option in enumerate(options)}
+        selected = []
+        other = ""
+        for value in values:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"Question {index}: answers must be non-empty strings.")
+            if value in positions:
+                selected.append(positions[value])
+            elif other:
+                raise ValueError(f"Question {index}: provide at most one custom answer.")
+            else:
+                other = value
+        return {"selected": selected, "other": other}
 
     def answer(self, action: str, answers: Any) -> None:
         with self.lock:
@@ -84,6 +112,8 @@ class Request:
                  "The user wants to discuss these questions. Ask what they would like to clarify."]
         for i, (q, answer) in enumerate(zip(self.questions, answers), 1):
             options = q["options"]
+            if isinstance(answer, list):
+                answer = self._label_answer(options, answer, i)
             if not isinstance(answer, dict) or answer.keys() - {"selected", "other", "notes"}:
                 raise ValueError(f"Question {i}: expected selected, other and optional notes.")
             selected = answer.get("selected")

@@ -793,7 +793,7 @@ class Agent:
 
     def request_user_input(self, args: dict[str, Any]) -> str:
         show = self.on_question
-        if show is None:
+        if show is None or not self._interactive:
             return "request_user_input requires an interactive interface."
         request = _questions.Request(args)
         self._set_abort(request.done.set)

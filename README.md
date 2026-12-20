@@ -153,6 +153,11 @@ In the terminal, browser and desktop app, the model can ask up to four questions
 `request_user_input`. Choose an option or type your own answer. Use Tab to switch questions and Esc to decline.
 You can review multiple answers before submitting. Unattended runs expose only `bash`.
 
+For clients adapting OpenCode questions, `multiple` is accepted as an alias for `multiSelect`. Use one flag per
+question. Send the pending request's `id`, `"action": "submit"` and one list of labels per question to
+`POST /api/sessions/{session}/answer`, for example `"answers": [["Grid"], ["Daily", "Weekly"]]`.
+One unlisted string per question counts as a custom answer. The usual single-choice limit still applies.
+
 After every turn the model sees its own meter: context size, tokens (with the cached share), cost and elapsed time.
 
 The model-facing side stays this small on purpose. The human-facing side is complete: the desktop app (beta), a
