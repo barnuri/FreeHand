@@ -4,13 +4,31 @@ from __future__ import annotations
 import json
 import stat
 import threading
+import unittest
 import urllib.parse
 import urllib.request
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
 from freehand import cli, mcp_oauth, session
+
+
+class TestBearerChallenge(unittest.TestCase):
+    def test_multiple_challenges__only_bearer_parameters_apply(self) -> None:
+        headers = Message()
+        headers.add_header("WWW-Authenticate", 'Basic realm="tools, Bearer hidden"')
+        headers.add_header("WWW-Authenticate", 'Basic realm="users", bEaReR realm="a,b", SCOPE = "read write", '
+                           'Digest realm="other", scope="ignored"')
+        challenge = mcp_oauth.bearer_challenge(headers)
+        self.assertEqual('bEaReR realm="a,b", SCOPE = "read write"', challenge)
+        self.assertEqual("read write", mcp_oauth._param(challenge, "scope"))
+
+    def test_similar_scheme_or_quoted_realm__no_bearer_challenge(self) -> None:
+        headers = Message()
+        headers.add_header("WWW-Authenticate", 'BearerExtra realm="tools, Bearer hidden"')
+        self.assertEqual("", mcp_oauth.bearer_challenge(headers))
 
 
 class FakeServer:
@@ -41,6 +59,8 @@ class FakeServer:
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 for k, v in (extra or {}).items():
+                    if k == "WWW-Authenticate":
+                        self.send_header(k, 'Basic realm="tools"')
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(raw)

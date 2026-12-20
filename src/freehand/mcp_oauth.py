@@ -28,6 +28,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from email.message import Message
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -150,6 +151,19 @@ def _problem(what: str, status: int, body: Any) -> OAuthError:
 
 
 # ---- discovery ---------------------------------------------------------------------------------------------------- #
+def bearer_challenge(headers: Message) -> str:
+    for value in headers.get_all("WWW-Authenticate", []):
+        parts: list[str] = []
+        for item in urllib.request.parse_http_list(value):
+            if parts and not re.match(r"^[\w.-]+\s*=", item):
+                break
+            if parts or re.match(r"(?i)^bearer(?:\s|$)", item):
+                parts.append(item)
+        if parts:
+            return ", ".join(parts)
+    return ""
+
+
 def challenge(url: str) -> str:
     """The server's `WWW-Authenticate` header, from a request that carries no credentials."""
     ping = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -158,12 +172,16 @@ def challenge(url: str) -> str:
     status, hdrs, _ = _fetch(url, js=ping, headers={"Accept": "application/json, text/event-stream"})
     if status != 401:
         raise OAuthError(f"the server answered HTTP {status} without credentials, so it does not ask for a sign-in")
-    return str(hdrs.get("WWW-Authenticate") or "")
+    return bearer_challenge(hdrs)
 
 
 def _param(header: str, key: str) -> str | None:
-    found = re.search(rf'{key}="([^"]*)"', header)
-    return found.group(1) if found else None
+    params = header[len("Bearer"):].lstrip()
+    for item in urllib.request.parse_http_list(params):
+        name, sep, value = item.partition("=")
+        if sep and name.strip().lower() == key:
+            return value.strip().strip('"')
+    return None
 
 
 def discover(url: str, header: str = "") -> dict[str, Any]:

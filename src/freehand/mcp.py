@@ -185,8 +185,7 @@ class Http:
                 raise
             # No sign-in yet, or the token is refused: use another call's new token, renew it, or sign in (the
             # browser opens, and the link is printed for a terminal without one). Then the message goes once more.
-            ask = (exc.challenge.lstrip().lower().startswith("bearer")
-                   and os.environ.get("FREEHAND_MCP_AUTOLOGIN") != "0")
+            ask = bool(exc.challenge) and os.environ.get("FREEHAND_MCP_AUTOLOGIN") != "0"
             try:
                 token = mcp_oauth.renew(str(self.name), self.url, self.spec, self.sent, exc.challenge,
                                         lambda text: print(text, file=sys.stderr, flush=True), signin=ask)
@@ -241,7 +240,7 @@ class Http:
                                "endpoint with the service provider before changing the server's url") from None
             detail = exc.read().decode("utf-8", "replace")[:500].strip()
             raise McpError(f"the server answered HTTP {exc.code}" + (f": {detail}" if detail else ""),
-                           exc.code, exc.headers.get("WWW-Authenticate") or "") from None
+                           exc.code, mcp_oauth.bearer_challenge(exc.headers)) from None
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise McpError(f"could not reach {self.url} ({getattr(exc, 'reason', exc)})") from None
 
