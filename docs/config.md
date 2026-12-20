@@ -376,7 +376,9 @@ refuses too. The reason is what it wrote to standard error, or else to standard 
 - `pre_reply` runs when the model replies without a command, which would end the turn. A refusal keeps the turn
   going: the reason goes to the model as a harness note and the model is called again. It does so at most
   `max_reply_refusals` times in one turn (an integer under `hooks`, 1 to 10, default 2); the reply after that ends
-  the turn without another check. Each refusal is written to the session's `log/harness.log` and
+  the turn without another check by default. Set `"strict_pre_reply": true` under `hooks` to check that final
+  reply too. A final refusal stops the turn with status `stopped_pre_reply` (headless exit 1) and the hook's
+  reason. It never triggers another model call. Each refusal is written to the session's `log/harness.log` and
   `log/journal.jsonl`.
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.

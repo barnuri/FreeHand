@@ -3420,7 +3420,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
                 return 1, ""
             # leaves the session idle, for the next message
             status, summary = agent.submit(message, on_cancel=stopped, interactive=False)
-            rc = 1 if status in ("error", "stopped_usage_limit") else 0
+            rc = 1 if status in ("error", "stopped_usage_limit", "stopped_pre_reply") else 0
     except KeyboardInterrupt:
         if not tidied:
             stopped()

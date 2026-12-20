@@ -775,6 +775,7 @@ class Agent:
         # sees a reply that would end the turn; a reason sends it back to the model, at most max_reply_refusals times
         self.pre_reply_hook: Callable[[str, int], str | None] | None = None
         self.max_reply_refusals = 2
+        self.strict_pre_reply = False
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
         try:
@@ -1812,7 +1813,7 @@ class Agent:
                 self.log(f"resumed at turn {self.meta['turn']} ({len(self.items)} items)")
             status, summary = self.run_turn(interactive=False)
             self.finish(status, summary)
-            return 1 if status in ("error", "stopped_usage_limit") else 0
+            return 1 if status in ("error", "stopped_usage_limit", "stopped_pre_reply") else 0
 
     def add_user_context(self, text: str) -> None:
         """Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
@@ -2070,7 +2071,8 @@ class Agent:
             self.log(self.status_line()[10:] + f" | {len(calls)} tool calls | {len(self.items)} items")
             # A reply cut off by the output limit is not the model's decision to stop: it gets another call.
             if not calls and resp.get("status") != "incomplete":
-                if self.pre_reply_hook is not None and reply_refusals >= self.max_reply_refusals:
+                at_limit = reply_refusals >= self.max_reply_refusals
+                if self.pre_reply_hook is not None and at_limit and not self.strict_pre_reply:
                     self.log(f"pre_reply hooks refused {reply_refusals} replies in this turn; this one ends it "
                              "without another check")
                 elif self.pre_reply_hook is not None:
@@ -2078,6 +2080,9 @@ class Agent:
                     if objection:
                         reply_refusals += 1
                         self.journal("reply_refused", reason=objection[:2000], count=reply_refusals)
+                        if at_limit:
+                            self.log(f"pre_reply refused the final reply: {objection[:200]}")
+                            return "stopped_pre_reply", f"pre_reply refused the final reply: {objection}"
                         self.log(f"pre_reply hook refused the reply ({reply_refusals} of "
                                  f"{self.max_reply_refusals}): {objection[:200]}")
                         self.append_note("[harness] a pre_reply hook in the user's config did not accept this reply "

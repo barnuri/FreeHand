@@ -68,13 +68,14 @@ def configured(event: str) -> list[dict[str, Any]]:
     return out
 
 
-def reply_refusal_limit() -> int:
-    """How many times `pre_reply` hooks may send the model back in one turn ("max_reply_refusals" under "hooks")."""
+def reply_policy() -> tuple[int, bool]:
     raw = session.load_settings().get("hooks")
-    value = raw.get("max_reply_refusals", DEFAULT_REPLY_REFUSALS) if isinstance(raw, dict) else DEFAULT_REPLY_REFUSALS
+    if not isinstance(raw, dict):
+        return DEFAULT_REPLY_REFUSALS, False
+    value = raw.get("max_reply_refusals", DEFAULT_REPLY_REFUSALS)
     if type(value) is not int:          # bool is an int too, and not a count
-        return DEFAULT_REPLY_REFUSALS
-    return max(1, min(value, MAX_REPLY_REFUSALS))
+        value = DEFAULT_REPLY_REFUSALS
+    return max(1, min(value, MAX_REPLY_REFUSALS)), raw.get("strict_pre_reply") is True
 
 
 def refuse_turn(session_dir: Path, cwd: Path, message: str) -> str | None:
@@ -304,7 +305,7 @@ def attach(agent: Any, session_dir: Path, cwd: Path) -> None:
                                 "duration_s": round(duration_s, 3)}, cwd=cwd, blocking=False)
 
     def pre_reply(reply: str, refusals: int) -> str | None:
-        agent.max_reply_refusals = reply_refusal_limit()     # read when used, like the hooks themselves
+        agent.max_reply_refusals, agent.strict_pre_reply = reply_policy()
         return run_event("pre_reply", {"session": sid, "cwd": str(cwd), "reply": reply, "refusals": refusals},
                          cwd=cwd, blocking=True)
 

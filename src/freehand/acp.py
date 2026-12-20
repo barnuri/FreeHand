@@ -173,7 +173,8 @@ class Conversation:
                         self.tool_update(self.output, "failed")
                         self.tool = None
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
-                               "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
+                               "stopped_pre_reply": "refusal", "stopped_max_turns": "max_turn_requests",
+                               "context_full": "max_tokens"}
                     if self.refused:
                         # -32000 as well: nothing was recorded, and the client is told the hook's own reason
                         reply = {"error": {"code": -32000, "message": self.refused + " The prompt was not sent."}}

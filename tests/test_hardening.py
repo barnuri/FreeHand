@@ -318,6 +318,47 @@ def test_a_pre_reply_hook_that_always_refuses_is_capped(tmp_path, limit, calls):
     assert "this one ends it without another check" in (h / "log" / "harness.log").read_text()
 
 
+@pytest.mark.parametrize("strict, final, expected, checks", [
+    (True, "unfinished", "stopped_pre_reply", [0, 1]),
+    (True, "verified", "done", [0, 1]),
+    ("true", "unfinished", "done", [0]),
+])
+def test_strict_final_reply_check_never_adds_a_model_call(tmp_path, strict, final, expected, checks):
+    review = hook_script(tmp_path, "review", "if ev['reply'] != 'verified':\n    sys.exit('missing evidence')")
+    session.save_setting("hooks", {"pre_reply": [review], "max_reply_refusals": 1, "strict_pre_reply": strict})
+    srv = FakeResponses([[say("first")], [say(final)]])
+    try:
+        h = make_session(tmp_path, srv.url)
+        agent = runtime.Agent(h)
+        hooks.attach(agent, h, tmp_path / "work")
+        assert agent.run() == (1 if expected == "stopped_pre_reply" else 0)
+    finally:
+        srv.close()
+    assert agent.meta["status"] == expected
+    assert agent.meta["finish_summary"] == (final if expected == "done" else
+                                            "pre_reply refused the final reply: missing evidence")
+    assert [event["refusals"] for event in hook_events(tmp_path)] == checks
+    assert len(srv.requests) == 2
+
+
+def test_strict_pre_reply_stops_new_and_resumed_headless_runs(tmp_path, monkeypatch, capsys):
+    review = hook_script(tmp_path, "review", "sys.exit('tests still failing')")
+    session.save_setting("hooks", {"pre_reply": [review], "max_reply_refusals": 1, "strict_pre_reply": True})
+    srv = FakeResponses([[say("done")] for _ in range(4)])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        for args in ([], ["-c"]):
+            assert cli.main([*args, "--json", "-p", "check"]) == 1
+            result = json.loads(capsys.readouterr().out.splitlines()[-1])
+            assert result["status"] == "stopped_pre_reply"
+            assert "tests still failing" in result["summary"]
+    finally:
+        srv.close()
+    assert len(srv.requests) == 4
+    assert [event["refusals"] for event in hook_events(tmp_path)] == [0, 1, 0, 1]
+
+
 def test_a_pre_reply_hook_that_times_out_sends_the_model_back(tmp_path):
     session.save_setting("hooks", {"max_reply_refusals": 1, "pre_reply": [
         {"command": hook_script(tmp_path, "slow", "time.sleep(10)"), "timeout_s": 1}]})
