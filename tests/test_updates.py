@@ -30,7 +30,7 @@ def installed(tmp_path, monkeypatch):
     monkeypatch.delenv("FREEHAND_NO_UPDATE_CHECK", raising=False)
     monkeypatch.setattr(updates, "INDEX", index.as_uri())
     monkeypatch.setattr(cli, "update_command",
-                        lambda prefix, package, release=None: ["uv", "tool", "upgrade", cli.DIST])
+                        lambda prefix, package, release=None: [sys.executable, "-c", "raise SystemExit(1)"])
     monkeypatch.setattr(installation, "folder", lambda: tmp_path)
     monkeypatch.setattr(updates, "_become", become)
 
@@ -141,6 +141,20 @@ def test_only_true_installs(installed, capsys, settings):
     assert updates.notice()
     updates.install()
     assert capsys.readouterr().out == ""
+
+
+def test_failed_refresh_keeps_manual_notice_but_blocks_install(installed, monkeypatch: pytest.MonkeyPatch,
+                                                             tmp_path: Path) -> None:
+    configure(auto_update=True)
+    assert check()
+    now = time.time()
+    monkeypatch.setattr(updates.time, "time", lambda: now + updates.DAY_S + 1)
+    monkeypatch.setattr(updates, "INDEX", (tmp_path / "missing.json").as_uri())
+    monkeypatch.setattr(updates, "_become", lambda *args: pytest.fail("stale release reached installer"))
+    assert check()
+    assert not check()
+    updates.install()
+    assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
 
 
 def test_an_installation_that_follows_a_source_is_only_notified(installed, monkeypatch, capsys):
@@ -286,7 +300,7 @@ installation.use()
 updates.install()
 """
     configure(auto_update=True)
-    updates._save(latest=NEWER, checked=time.time())
+    updates._save(latest=NEWER, checked=time.time(), confirmed=time.time())
     env = {k: v for k, v in os.environ.items() if k != "FREEHAND_NO_UPDATE_CHECK"}
     return subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
@@ -468,6 +482,7 @@ def test_the_installer_never_imports_from_the_project(installed, isolated_home, 
 
 
 def test_the_installer_is_not_resolved_from_the_project(installed, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "update_command", lambda prefix, package, release=None: ["uv", "--version"])
     project, trusted = tmp_path / "project", tmp_path / "trusted"
     project_bin = project / "bin"
     project_bin.mkdir(parents=True)

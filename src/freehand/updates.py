@@ -21,13 +21,19 @@ from freehand.runtime import auth, pylaunch
 
 INDEX = f"https://pypi.org/pypi/{cli.DIST}/json"
 DAY_S = 24 * 3600
+MAX_VERSION_LENGTH = 128
 
 
 def _version(text: Any) -> tuple[int, ...] | None:
     """A final release as numbers; None for anything else, which is then neither compared nor shown."""
-    if not isinstance(text, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)+", text):
+    if not isinstance(text, str) or len(text) > MAX_VERSION_LENGTH:
         return None
-    return tuple(int(part) for part in text.split("."))
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", text):
+        return None
+    parts = [int(part) for part in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _state() -> dict[str, Any]:
@@ -94,9 +100,12 @@ def mode() -> str:
     return "notify"
 
 
-def newer() -> str | None:
+def newer(*, require_fresh: bool = False) -> str | None:
     """The latest release the last check saw, when it is newer than this one."""
-    latest = _state().get("latest")
+    state = _state()
+    if require_fresh and not _within_a_day(state.get("confirmed")):
+        return None
+    latest = state.get("latest")
     found, current = _version(latest), _version(__version__)
     return latest if found and current and found > current else None
 
@@ -113,7 +122,7 @@ def check_later() -> threading.Thread | None:
             with urllib.request.urlopen(INDEX, timeout=10) as resp:
                 latest = json.load(resp)["info"]["version"]
             if _version(latest):
-                _save(latest=latest)
+                _save(latest=latest, confirmed=time.time())
         except Exception:  # noqa: BLE001  (offline, or an index that answers something else: the next day asks again)
             pass
     thread = threading.Thread(target=work, name="freehand-update-check", daemon=True)
@@ -126,7 +135,7 @@ def notice() -> str | None:
     latest, how = newer(), mode()
     if latest is None or how == "off":
         return None
-    if how == "auto" and not _tried_today():
+    if how == "auto" and newer(require_fresh=True) == latest and not _tried_today():
         return f"Freehand {latest} is available and will be installed when this session ends"
     return f"Freehand {latest} is available: freehand update"
 
@@ -167,7 +176,7 @@ def install() -> None:
     there is something to install: Freehand imports modules as it needs them, so replacing its files under a run, or
     under a thread the session left behind, would mix two versions. Nothing is installed while another Freehand runs
     from the same files, and one that starts meanwhile waits for the installer."""
-    latest = newer()
+    latest = newer(require_fresh=True)
     if latest is None or mode() != "auto" or _tried_today():
         return
     cmd = _command(latest)

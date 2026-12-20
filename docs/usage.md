@@ -360,7 +360,8 @@ latest release. When there is a newer one, the next session opens with a line th
 Freehand 0.1.6 is available: freehand update
 ```
 
-`"auto_update": true` in `~/.freehand/config.json` runs the update for you when the session ends, and the shell
+`"auto_update": true` in `~/.freehand/config.json` allows installation only for a release confirmed by PyPI in
+the last 24 hours. Older cached releases still show the manual command. The update runs at session exit, and the shell
 comes back once it has finished. Ctrl-C stops waiting and leaves it running in the background. Its output is in
 `~/.freehand/update-<id>.log`, where `<id>` names the installation because installations can share a home; an update
 that failed is tried again a day later. One that has not finished after 10 minutes is stopped; if Freehand no longer
