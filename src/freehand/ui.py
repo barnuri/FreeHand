@@ -1712,10 +1712,8 @@ class Interactive:
                     continue
                 prefill, self.prefill = self.prefill, ""
                 try:
-                    self.prompt.commands = self.menu_commands()
-                    self.prompt.skills = [
-                        "/" + c["name"] for c in usercommands.available(self.cwd, self.trusted(), COMMANDS)
-                        if c["kind"] == "skill"]
+                    self.prompt.skills = []
+                    self.prompt.commands = self.menu_commands(self.prompt.skills)
                 except Exception:  # noqa: BLE001  (a command file that cannot be read: the built-ins stay)
                     self.prompt.commands = COMMANDS
                 try:
@@ -1891,11 +1889,14 @@ class Interactive:
         """Whether this folder's own instructions, skills and commands are used (decided when the session began)."""
         return self.agent.cfg.get("project_instructions", True) is not False
 
-    def menu_commands(self) -> dict[str, str]:
+    def menu_commands(self, skills: list[str] | None = None) -> dict[str, str]:
         """The `/` menu: Freehand's commands, then the ones that are messages (yours, the project's when it is
         trusted, the skills by name, /init and /review)."""
+        commands = usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)
+        if skills is not None:
+            skills.extend("/" + c["name"] for c in commands if c["kind"] == "skill")
         mine = {"/" + c["name"]: c["description"] + (" (skill)" if c["kind"] == "skill" else "")
-                for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
+                for c in commands}
         return {**COMMANDS, **mine}
 
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:

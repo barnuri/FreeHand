@@ -66,3 +66,24 @@ def test_a_skill_named_in_the_middle_of_a_message_is_expanded(tmp_path, monkeypa
     assert "skill" not in usercommands.expand(tmp_path, "x\n```\n/deploy\n```", project=False) \
         if usercommands.expand(tmp_path, "x\n```\n/deploy\n```", project=False) else True
     assert usercommands.inline_names("a /deploy /Deploy\n`b` /x-y") == ["deploy", "x-y"]
+
+
+def test_skill_combinations_and_code_examples(tmp_path, isolated_home):
+    for name in ("audit", "deploy"):
+        skill = isolated_home / "skills" / name
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(f"---\nname: {name}\ndescription: demo\n---\nSteps\n")
+    for text in ("/audit then /deploy and /audit", "/audit\n/deploy", "check /audit\n/deploy"):
+        out = usercommands.expand(tmp_path, text)
+        assert out.count("Use the `audit` skill") == out.count("Use the `deploy` skill") == 1
+    for text in ("show `run /deploy now`", "``code ` /deploy ` ``", "example\n~~~~\n```\n /deploy\n~~~~"):
+        assert usercommands.inline_names(text) == []
+
+
+def test_no_command_lookup_for_ordinary_messages(tmp_path, monkeypatch):
+    def unexpected(*args):
+        raise AssertionError("ordinary messages should not read skill directories")
+
+    monkeypatch.setattr(usercommands, "available", unexpected)
+    for text in ("hello", "see /usr/bin", "`run /deploy now`"):
+        assert usercommands.expand_inline(tmp_path, text) == text

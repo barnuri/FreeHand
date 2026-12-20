@@ -6,6 +6,9 @@ All notable changes to Freehand are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Complete multiple skills with `/` while composing a terminal message, without sending it early (#772).
+
 ## [0.1.5] - 2026-12-09
 
 ### Changed
