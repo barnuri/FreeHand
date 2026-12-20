@@ -1052,7 +1052,10 @@ def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     if project:
         cwd = cwd.resolve()
         for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
-            dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
+            for folder in (".agents", ".freehand"):
+                root = base / folder / "skills"
+                if root not in dirs:
+                    dirs.append(root)
     return dirs
 
 
@@ -1061,8 +1064,15 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
     found: dict[str, dict[str, str]] = {}
     for root in skill_dirs(cwd, project):
-        for f in sorted(root.glob("*/SKILL.md")) if root.is_dir() else []:
+        try:
+            entries = sorted(root.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            f = entry / "SKILL.md"
             try:
+                if not f.is_file():
+                    continue
                 with f.open(encoding="utf-8-sig", errors="replace") as source:
                     meta = front_matter(source)
             except OSError:
