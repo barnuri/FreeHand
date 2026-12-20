@@ -11,11 +11,36 @@ import pytest
 from fakes import FakeResponses, call, developer_texts, say
 from repl_driver import Driver, wait_until
 from freehand import session
-from freehand.snapshots import SnapshotConflict, Snapshots
+from freehand.snapshots import SnapshotConflict, Snapshots, ignores_case
 
 
 def git(cwd: Path, *args: str) -> str:
     return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout
+
+
+def test_ignores_case_matches_the_file_system(tmp_path):
+    (tmp_path / "Foo.txt").write_text("x")
+    assert ignores_case(tmp_path) == (tmp_path / "fOO.TXT").exists()
+    (tmp_path / "Foo.txt").unlink()
+    assert ignores_case(tmp_path) == (tmp_path.parent / tmp_path.name.swapcase()).exists()
+    assert not ignores_case(tmp_path / "missing")
+
+
+def test_undo_keeps_a_file_renamed_only_in_case_where_the_work_tree_ignores_case(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "Foo.txt").write_text("keep me")
+    if not ignores_case(work):
+        pytest.skip("needs a work tree that ignores case (a Windows drive in WSL, macOS)")
+    (tmp_path / "session").mkdir()
+    snaps = Snapshots(tmp_path / "session", work)
+    assert snaps.checkpoint("rename")
+    # The repository as it is under a case-sensitive FREEHAND_HOME (the WSL case); macOS's git init would say true.
+    git(work, f"--git-dir={snaps.git_dir}", "config", "core.ignorecase", "false")
+    (work / "Foo.txt").rename(work / "tmp.txt")
+    (work / "tmp.txt").rename(work / "foo.txt")
+    snaps.undo()
+    assert [p.read_text() for p in work.iterdir()] == ["keep me"]
 
 
 def test_undo_restores_modified_deleted_and_removes_added_files(tmp_path):
@@ -322,6 +347,26 @@ def test_rewind_takes_back_only_the_turns_lines_and_keeps_edits_made_between_the
     assert (work / "a.txt").read_text() == LINES.replace("line 8", "mine 8").replace("line 5", "mine 5")
     assert (work / "b.txt").read_text() == "b0\n"
     assert snaps.entries() == [] and snaps.overwritten is None
+
+
+def test_rewind_keeps_edits_to_other_files_when_the_turn_touched_a_name_git_reads_as_a_glob(tmp_path):
+    # Why: a bare `git checkout -- *.txt` expands the pathspec and overwrites files the turn never touched.
+    work, sess = tmp_path / "work", tmp_path / "home" / "sessions" / "s1"
+    work.mkdir()
+    (work / "sub").mkdir()
+    (work / "*.txt").write_text("star0\n")
+    (work / "sub" / "b.txt").write_text("b0\n")
+    sess.mkdir(parents=True)
+    snaps = Snapshots(sess, work)
+    c1 = snaps.checkpoint("turn 1")
+    (work / "*.txt").write_text("star-agent\n")
+    snaps.finish(c1, snaps.diff(c1, max_chars=0)["to"])
+    (work / "sub" / "b.txt").write_text("b-human\n")
+
+    snaps.restore_to(c1, require_end=True)
+
+    assert (work / "*.txt").read_text() == "star0\n"
+    assert (work / "sub" / "b.txt").read_text() == "b-human\n"
 
 
 def test_the_same_lines_changed_between_turns_stop_the_rewind_until_forced_and_can_be_put_back(tmp_path):
