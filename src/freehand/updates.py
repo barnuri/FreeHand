@@ -18,13 +18,19 @@ from freehand.runtime import auth
 
 INDEX = f"https://pypi.org/pypi/{cli.DIST}/json"
 DAY_S = 24 * 3600
+MAX_VERSION_LENGTH = 128
 
 
 def _version(text: Any) -> tuple[int, ...] | None:
     """A final release as numbers; None for anything else, which is then neither compared nor shown."""
-    if not isinstance(text, str) or not re.fullmatch(r"[0-9]+(\.[0-9]+)+", text):
+    if not isinstance(text, str) or len(text) > MAX_VERSION_LENGTH:
         return None
-    return tuple(int(part) for part in text.split("."))
+    if not re.fullmatch(r"[0-9]+(\.[0-9]+)+", text):
+        return None
+    parts = [int(part) for part in text.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 def _state() -> dict[str, Any]:

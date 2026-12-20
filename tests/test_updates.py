@@ -55,6 +55,22 @@ def test_versions_compare_as_numbers(publish, monkeypatch):
     assert "0.1.10" in updates.notice()
 
 
+def test_trailing_zeros_do_not_make_a_new_release(publish, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(updates, "__version__", "1.2")
+    publish("1.2.0.0")
+    assert check()
+    assert updates.notice() is None
+
+
+def test_oversized_cached_version_does_not_interrupt_startup(publish, isolated_home) -> None:
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    state = {"latest": "9" * 5000 + ".0"}
+    (isolated_home / "update.json").write_text(json.dumps(state), encoding="utf-8")
+    assert updates.notice() is None
+    assert check()
+    assert NEWER in updates.notice()
+
+
 def test_the_check_runs_once_a_day(publish, monkeypatch):
     assert check()
     assert not check()
