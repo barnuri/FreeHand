@@ -1336,9 +1336,11 @@ class Interactive:
     def end_session(self) -> None:
         hooks.run_event("on_session_end", {"session": self.dir.name, "cwd": str(self.cwd)}, cwd=self.cwd)
 
-    def open(self, session_dir: Path) -> None:
+    def open(self, session_dir: Path, *, cwd: Path | None = None) -> None:
         if hasattr(self, "dir"):
             self.end_session()
+        if cwd is not None:
+            self.cwd = cwd
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -3056,12 +3058,11 @@ class Interactive:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
-            self.open(chosen["path"])
-            self.forget_inputs()
             where = Path(str(chosen.get("cwd") or self.cwd))
             moved = where != self.cwd and where.is_dir()
+            self.open(chosen["path"], cwd=where if moved else self.cwd)
+            self.forget_inputs()
             if moved:                                        # its folder: commands and @ files are there
-                self.cwd = where
                 if self.prompt is not None:
                     self.prompt.files = inputs.FileIndex(where)
                     history = self.prompt.buffer.history
