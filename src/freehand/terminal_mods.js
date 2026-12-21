@@ -71,7 +71,9 @@ function matches(expected, value) {
 }
 
 function text(children, separator) {
-    return [children].flat().filter(child => typeof child === "string").join(separator);
+    return [children].flat().filter(child =>
+        typeof child === "string" || typeof child === "boolean" || Number.isFinite(child)
+    ).join(separator);
 }
 
 const api = {
