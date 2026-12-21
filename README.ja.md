@@ -70,8 +70,8 @@ pip install freehand-ai
 # または: uv tool install freehand-ai
 ```
 
-このスクリプトは、[uv](https://docs.astral.sh/uv/) がなければ先にインストールし、続いて専用の Python 3.12 とともに
-Freehand をインストールします。uv がすでにある場合は、`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand` で同じことができます。どちらの方法でも
+このスクリプトは、[uv](https://docs.astral.sh/uv/) がなければ先にインストールし、続いて専用の Python 3.15 とともに
+Freehand をインストールします。uv がすでにある場合は、`uv tool install --python 3.15 git+https://github.com/microsoft/FreeHand` で同じことができます。どちらの方法でも
 `freehand update` でアップグレードできます。Freehand 自体の開発については、[開発](#開発)を参照してください。
 
 ## クイックスタート

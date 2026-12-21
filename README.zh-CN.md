@@ -70,8 +70,8 @@ pip install freehand-ai
 # 或：uv tool install freehand-ai
 ```
 
-脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.12。已经装了 uv 的话，等价命令是
-`uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`。通过 uv tool 安装的版本可用 `freehand update` 升级。
+脚本会在缺少 [uv](https://docs.astral.sh/uv/) 时先安装它，再安装 Freehand 及其自带的 Python 3.15。已经装了 uv 的话，等价命令是
+`uv tool install --python 3.15 git+https://github.com/microsoft/FreeHand`。通过 uv tool 安装的版本可用 `freehand update` 升级。
 如果要参与开发，见[开发](#开发)。
 
 ## 快速开始

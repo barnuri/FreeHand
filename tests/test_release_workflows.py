@@ -41,7 +41,7 @@ def test_shared_checks_cover_supported_platforms_browser_runtime_install_and_dep
     assert "  workflow_call:\n" in source
     tests = job(source, "core")
     assert "os: [ubuntu-latest, macos-latest]" in tests
-    assert 'python: ["3.10", "3.14"]' in tests
+    assert 'python: ["3.10", "3.14", "3.15"]' in tests
     assert "pytest -q --suite=core" in tests
     quality = job(source, "quality")
     for command in ("pyflakes src tests .github/scripts", "node --check", "uv build", "actionlint"):

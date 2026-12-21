@@ -72,8 +72,8 @@ pip install freehand-ai
 # 또는: uv tool install freehand-ai
 ```
 
-이 스크립트는 [uv](https://docs.astral.sh/uv/)가 없으면 먼저 설치한 다음, 전용 Python 3.12와 함께 Freehand를 설치합니다.
-이미 uv가 있다면 `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`로 같은 작업을 할 수 있습니다.
+이 스크립트는 [uv](https://docs.astral.sh/uv/)가 없으면 먼저 설치한 다음, 전용 Python 3.15와 함께 Freehand를 설치합니다.
+이미 uv가 있다면 `uv tool install --python 3.15 git+https://github.com/microsoft/FreeHand`로 같은 작업을 할 수 있습니다.
 어느 방법으로 설치했든 `freehand update`로 업그레이드할 수 있습니다. Freehand 자체를 개발하려면 [개발](#개발)을
 참조하십시오.
 

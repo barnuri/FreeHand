@@ -70,8 +70,8 @@ pip install freehand-ai
 # or: uv tool install freehand-ai
 ```
 
-The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.12. If you
-already have uv, the same thing is `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
+The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.15. If you
+already have uv, the same thing is `uv tool install --python 3.15 git+https://github.com/microsoft/FreeHand`.
 `freehand update` upgrades the uv tool installation. To work on Freehand itself, see [Development](#development).
 
 ## Quick start
