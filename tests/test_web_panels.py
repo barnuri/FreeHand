@@ -73,6 +73,19 @@ def test_the_shell_s_questions_are_answered_and_keys_follow_its_cursor_mode():
     assert keys == ["\x1b[A", "\x1bOA", "\x03", "\x1bb"]
 
 
+def test_models_runs_the_same_picker_without_an_extra_menu_entry():
+    source = (WEB / "app.js").read_text(encoding="utf-8")
+    commands = source[source.index("const COMMANDS ="):source.index("let fileQuery")]
+    assert run(commands + """
+        let picks = 0;
+        function pickModelAndEffort() { picks++; }
+        const view = {commands: []};
+        function notice() {}
+        [runCommand('/model'), runCommand('/models'), runCommand('/models foo'), picks,
+         COMMANDS.map(c => c[0]).filter(name => name.startsWith('/mo'))]
+    """) == ["ran", "ran", "ran", 3, ["/model"]]
+
+
 def model_label(name: str) -> str:
     source = (WEB / "app.js").read_text(encoding="utf-8")
     start = source.index("function modelLabel(")
