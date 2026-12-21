@@ -379,7 +379,8 @@ refuses too. The reason is what it wrote to standard error, or else to standard 
   the turn without another check by default. Set `"strict_pre_reply": true` under `hooks` to check that final
   reply too. A final refusal stops the turn with status `stopped_pre_reply` (headless exit 1) and the hook's
   reason. It never triggers another model call. Each refusal is written to the session's `log/harness.log` and
-  `log/journal.jsonl`.
+  `log/journal.jsonl`. Each `pre_reply` check reloads both settings. The decision to skip a check at the
+  limit uses the settings from the previous check. To apply one policy throughout a turn, edit it between turns.
 
 Freehand waits for a hook's own command; processes the hook starts in the background keep running after it exits.
 Redirect such a process's output (`cmd > /dev/null 2>&1 &`, or to a log file): otherwise what it prints is kept in a
