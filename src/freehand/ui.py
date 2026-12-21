@@ -2448,7 +2448,9 @@ class Interactive:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
                 if models:
-                    rows = [(m, "current" if m == current else "") for m in models]
+                    labels = session.price_labels(self.agent.cfg, models)
+                    rows = [(m, " · ".join(filter(None, ["current" if m == current else "", labels.get(m)])))
+                            for m in models]
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
                                        subtitle="Used for this session and new ones · type a name the list "
                                                 "does not have to use it",
@@ -3201,8 +3203,8 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         return [m["slug"] for m in result["models"]]
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
-        return [m["slug"] for m in auth.list_models(providers.request_key(str(gw.get("api_key_env") or "")),
-                                                    str(gw["api_base"]))]
+        key = providers.request_key(str(gw.get("api_key_env") or ""))
+        return [m["slug"] for m in session.priced_models(key, str(gw["api_base"]))]
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
@@ -3220,7 +3222,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
                                                 f"(or set ${cfg.get('api_key_env')}).")
         return [m["slug"] for m in session.refresh_models(key, cfg["api_base"], provider, timeout=5)]
     can_list = key or provider == "openai-chat" or cfg.get("auth") == "none"
-    return [m["slug"] for m in auth.list_models(key, cfg["api_base"])] if can_list else []
+    return [m["slug"] for m in session.priced_models(key, cfg["api_base"])] if can_list else []
 
 
 def discard(d: Path) -> None:

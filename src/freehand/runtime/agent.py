@@ -25,6 +25,7 @@ import contextlib
 import errno
 import getpass
 import hashlib
+from functools import lru_cache
 import http.client
 import json
 import os
@@ -159,6 +160,32 @@ PRICING: dict[str, dict[str, Any]] = {
                  "long_above": 200_000},
     "grok-4": _per_million(3.00, 0.75, 3.00, 15.00),
 }
+
+
+def gateway_price_path(base: str) -> Path:
+    # Distinct gateways may use the same model ID for different rate cards.
+    key = hashlib.sha256(base.rstrip("/").encode()).hexdigest()
+    return _auth.home() / "model-prices" / f"{key}.json"
+
+
+@lru_cache(maxsize=4)
+def _read_gateway_prices(path: Path, modified_ns: int) -> dict[str, Any]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def gateway_prices(cfg: dict[str, Any]) -> dict[str, Any]:
+    base = (cfg.get("gateway") or {}).get("api_base") or cfg.get("api_base")
+    if not base:
+        return {}
+    try:
+        path = gateway_price_path(base)
+        metadata = path.stat()
+        if time.time() - metadata.st_mtime > 86400:
+            return {}
+        return _read_gateway_prices(path, metadata.st_mtime_ns)
+    except (OSError, ValueError):
+        return {}
 
 
 def cached_pricing(model: str) -> dict[str, Any] | None:
@@ -1410,7 +1437,8 @@ class Agent:
 
     def _rates(self, inp: int) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
-        pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
+        pr = (self.cfg.get("pricing_per_token") or gateway_prices(self.cfg).get(model)
+              or PRICING.get(base_model(model)) or cached_pricing(model) or {})
         return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
 
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
