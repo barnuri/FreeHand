@@ -89,7 +89,7 @@ def output_is_tty(output: Any) -> bool:
 
 def encode_msg(msg: str) -> str:
     """Bound the terminal report before splitting lines or encoding multi-line diagnostics."""
-    line = (msg.lstrip()[:512].splitlines() or [""])[0].rstrip()
+    line = (msg.lstrip()[:4096].splitlines() or [""])[0].rstrip()[:512]
     if not line:
         return ""
     return base64.b64encode(line.encode("utf-8")).decode("ascii")

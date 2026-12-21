@@ -62,6 +62,12 @@ def test_large_status_message_is_clipped_at_a_character_boundary():
     assert decode_osc7501(report)["msg_decoded"] == "界" * 512
 
 
+def test_encode_msg_caps_sanitized_first_line_at_512_chars():
+    decoded = base64.b64decode(program_status.encode_msg("x" * 600 + "\nother")).decode("utf-8")
+    assert decoded == "x" * 512
+    assert program_status.encode_msg("  ok\n" + "y" * 600) == base64.b64encode(b"ok").decode("ascii")
+
+
 def test_format_report_wire_syntax_and_base64_msg():
     assert program_status.format_report("working") == "\x1b]7501;state=working:app=freehand\x1b\\"
     assert program_status.format_report("working", progress=42) == (
