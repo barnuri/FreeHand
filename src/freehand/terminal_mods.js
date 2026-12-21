@@ -72,7 +72,7 @@ function matches(expected, value) {
 
 function text(children, separator) {
     return [children].flat().filter(child =>
-        typeof child === "string" || typeof child === "boolean" || Number.isFinite(child)
+        typeof child === "string" || typeof child === "number"
     ).join(separator);
 }
 

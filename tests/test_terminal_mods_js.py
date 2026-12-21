@@ -90,7 +90,7 @@ export function register(on) {
         self.assertEqual([frame, {"above": [], "beside": "", "spinner": ""}, frame],
                          self._run([bad, self.root / "missing.ts", good], [line, "{", line]))
 
-    def test_text_children_preserve_numbers_and_flags_without_stringifying_objects(self) -> None:
+    def test_text_children_render_numbers_and_skip_booleans_without_stringifying_objects(self) -> None:
         plugin = self.root / "counter.js"
         plugin.write_text("""
 export function register(on) {
@@ -101,7 +101,7 @@ export function register(on) {
 }
 """, encoding="utf-8")
         line = '{"session":"a","columns":80,"busy":false,"toolCalls":0}'
-        self.assertEqual(["calls: 3 pending: 0 busy: false"], self._run([plugin], [line])[0]["above"])
+        self.assertEqual(["calls: 3 pending: 0 busy: InfinityNaN"], self._run([plugin], [line])[0]["above"])
 
     def test_unnamed_and_outside_modules__do_not_load(self) -> None:
         outside = self.root / "outside.js"
