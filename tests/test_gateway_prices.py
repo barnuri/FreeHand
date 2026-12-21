@@ -62,3 +62,9 @@ def test_bad_rates_do_not_hide_models_or_imply_free(listing, bad):
     listing[1]["llm_hub_price"] = {**PRICE, "long_context": {**PRICE, "threshold_tokens": -1}}
     assert len(session.priced_models(None, BASE)) == 2
     assert not session.price_labels({"api_base": BASE}, [MODEL, "dynamic"])
+
+
+def test_missing_cache_rates_are_not_derived_from_input():
+    rates = session.listed_rates({"input_usd_per_1m": 2, "output_usd_per_1m": 10})
+    assert rates == {"input": 2e-6, "output": 1e-5}
+    assert session.listed_rates({**PRICE, "cache_read_usd_per_1m": "x"}) is None

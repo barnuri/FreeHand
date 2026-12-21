@@ -436,7 +436,9 @@ def listed_rates(price: Any) -> dict[str, float] | None:
     rates = {}
     for source, key in (("input", "input"), ("output", "output"), ("cache_read", "cached_input"),
                         ("cache_write", "cache_write")):
-        value = price.get(source + "_usd_per_1m", price.get("input_usd_per_1m") if source.startswith("cache") else None)
+        value = price.get(source + "_usd_per_1m")
+        if value is None and source.startswith("cache"):
+            continue
         if type(value) not in (int, float) or not 0 <= value < 1e300:
             return None
         rates[key] = value / 1e6
