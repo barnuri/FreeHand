@@ -73,6 +73,12 @@ def test_existing_directory_is_not_overwritten(tmp_path, capsys):
     assert file.read_text() == "existing" and not capsys.readouterr().out
 
 
+def test_missing_credentials_with_run_dir_prints_once(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["-p", "test", "--run-dir", "saved"]) == 2
+    assert capsys.readouterr().err.count("Not signed in") == 1
+
+
 def test_early_error_still_ends_surface(tmp_path, capsys):
     directory = tmp_path / "node"
     assert cli.main(["-p", "test", "--resume", "missing", "--a2ui", "--run-dir", str(directory)]) == 2

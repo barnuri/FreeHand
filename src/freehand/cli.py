@@ -619,7 +619,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             from freehand.runtime import calltrace
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
-            print(problem, file=sys.stderr)
+            if not output:                           # the run output already prints the summary to stderr
+                print(problem, file=sys.stderr)
             if output:
                 output.emit({"type": "result", "status": "error", "summary": problem})
             elif as_json:                            # a script reading the events still gets its result line
