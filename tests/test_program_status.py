@@ -57,6 +57,11 @@ def decode_osc7501(seq: str) -> dict[str, str]:
     return fields
 
 
+def test_large_status_message_is_clipped_at_a_character_boundary():
+    report = program_status.format_report("error", msg="\n  " + "界" * 1000000 + "\nother")
+    assert decode_osc7501(report)["msg_decoded"] == "界" * 512
+
+
 def test_format_report_wire_syntax_and_base64_msg():
     assert program_status.format_report("working") == "\x1b]7501;state=working:app=freehand\x1b\\"
     assert program_status.format_report("working", progress=42) == (
