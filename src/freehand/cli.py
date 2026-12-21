@@ -573,6 +573,13 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
+def startup_error(problem: str, code: str, as_json: bool) -> int:
+    print(problem, file=sys.stderr)
+    if as_json:
+        print(json.dumps({"type": "result", "status": "error", "error_code": code, "summary": problem}), flush=True)
+    return 2
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
               resume: str | None = None) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
@@ -581,21 +588,18 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
 
     from freehand import session, ui, usercommands
 
-    def startup_error(problem: str) -> int:
-        print(problem, file=sys.stderr)
-        if as_json:
-            print(json.dumps({"type": "result", "status": "error", "summary": problem}), flush=True)
-        return 2
-
     if task.strip() == "-":
         task = sys.stdin.read()
     if not task.strip():
-        return startup_error("No task: give it after -p, or use `-p -` and write it to standard input.")
+        return startup_error("No task: give it after -p, or use `-p -` and write it to standard input.",
+                             "empty_task", as_json)
     d: Path | None = None
     if resume:
-        d = session.find(resume)
-        if d is None:
-            return startup_error(f"No single session matches {resume!r} (see `freehand sessions --all`).")
+        matches = session.matching_sessions(resume)
+        if len(matches) != 1:
+            return startup_error(f"No single session matches {resume!r} (see `freehand sessions --all`).",
+                                 "session_not_unique" if matches else "session_not_found", as_json)
+        d = matches[0]
     elif cont or resume is not None:
         found = session.for_cwd(cwd, interactive_only=False)
         if found:
@@ -624,7 +628,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
             from freehand.runtime import calltrace
             shutil.rmtree(d, ignore_errors=True)
             shutil.rmtree(calltrace.trace_dir(d), ignore_errors=True)
-            return startup_error(problem)
+            return startup_error(problem, "credentials", as_json)
         # a slash command that is a message (yours, a trusted project's, a skill, /init, /review) is sent as the
         # text it stands for, as the terminal sends it
         task = usercommands.expand(cwd, task.strip(), project=trusted, taken=ui.COMMANDS) or task.strip()
@@ -637,7 +641,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env",
+                 "--retry-budget-s", "--stream-max-retries"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -1237,6 +1242,8 @@ def main(argv: list[str] | None = None) -> int:
                         "activity goes to stderr, the final summary to stdout. `-p -` reads TASK from standard input")
     parser.add_argument("--json", action="store_true", help="with -p: print one JSON event per line on stdout "
                         "(text, tool_start, tool_end, context_edit, ..., then result)")
+    parser.add_argument("--retry-budget-s", type=int, help="with -p: cap retry waits per model call in seconds")
+    parser.add_argument("--stream-max-retries", type=int, help="with -p: interrupted stream retries per transport (0–100)")
     parser.add_argument("-c", "--continue", dest="cont", action="store_true",
                         help="continue the most recent session in this directory (with -p: TASK is its next message)")
     parser.add_argument("--resume", nargs="?", const="", metavar="SESSION",
@@ -1364,6 +1371,14 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    json_run = args.task is not None and args.json and not args.command
+    if args.retry_budget_s is not None or args.stream_max_retries is not None:
+        if args.task is None or args.command:
+            parser.error("retry overrides require -p without a subcommand")
+        if args.retry_budget_s is not None and args.retry_budget_s < 0:
+            return startup_error("--retry-budget-s must be non-negative", "invalid_request", json_run)
+        if args.stream_max_retries is not None and not 0 <= args.stream_max_retries <= 100:
+            return startup_error("--stream-max-retries must be 0–100", "invalid_request", json_run)
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
@@ -1371,8 +1386,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command != "web":  # The browser's recovery panel must open even with a broken config.
             session.read_settings()
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
-        print(exc, file=sys.stderr)
-        return 2
+        return startup_error(str(exc), "invalid_settings", json_run)
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()
@@ -1380,18 +1394,21 @@ def main(argv: list[str] | None = None) -> int:
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
-        print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
-              "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)
-        return 2
+        return startup_error("--provider openai-chat needs --api-base and --model (for example --api-base "
+                             "https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).",
+                             "invalid_request", json_run)
     if args.session_effort and not (args.cont or args.resume is not None):
         probe = session.new_config(cwd, interactive=False,
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
-            print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
-                  f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
-            return 2
+            return startup_error(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
+                                 f"The reasoning effort of {probe.get('model')} cannot be set.",
+                                 "invalid_request", json_run)
     if args.task is not None:
+        for key in ("retry_budget_s", "stream_max_retries"):
+            if getattr(args, key) is not None:
+                overrides[key] = getattr(args, key)
         return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
     return run_interactive(cwd, args, overrides)
 

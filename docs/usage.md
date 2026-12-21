@@ -296,16 +296,30 @@ With `--json`, stdout carries one JSON object per line instead:
 | `model_call` | `turn` | before each request to the model |
 | `text`, `reasoning` | `delta` | as the reply or a reasoning summary streams |
 | `tool_start` | `name`, `args` | before a tool runs |
-| `tool_end` | `name`, `result` | after it |
+| `tool_end` | `name`, `result`, plus `exit_code`, `killed`, `duration_s` when Bash ran | after it |
 | `context_edit` | counts before and after, `when` | the model (or you) edited the transcript |
 | `compaction_start`, `compaction`, `compaction_failed` | token estimates, archive path or error | optional auto-compaction |
-| `retry` | `reason`, `status`, `wait_s`, `attempt` | a failed model call is tried again (its streamed text is sent again) |
-| `result` | `status`, `summary`, `session`, `model`, `usage` | last |
+| `retry` | `reason`, `reason_code`, `status`, `wait_s`, `attempt`, `layer` | a failed model call is tried again (its streamed text is sent again) |
+| `result` | `status`, `summary`, `session`, `model`, `usage`, `run_usage`, optional `error_code` | last |
+
+`usage` is cumulative. Sum `run_usage` across invocations instead, especially when using `--resume`.
+The two objects have the same counters. A missing Bash exit code does not mean success: the tool may have
+been refused before execution.
+
+For unattended jobs, `freehand -p "task" --json --stream-max-retries 8 --retry-budget-s 30` allows up to eight
+stream retries per transport and caps total retry waits at 30 seconds per model call, not total run time.
+New sessions save these settings. On resume the flags apply only to that invocation. A peer that accepts
+the connection but disconnects before sending headers uses bounded retries, not indefinite network recovery.
+Use `reason_code` and `error_code` rather than parsing messages. Examples include `transport_error`,
+`provider_error`, `rate_limited`, `authentication`, `invalid_request` and `empty_reply`. A retry event
+describes an internal retry, not permission to replay the job or repeat its side effects.
 
 Startup errors exit with code 2. Before the `session` event (for example, an empty task or an unmatched
-`--resume` ID), the only output on stdout is a `result` with just `type`, `status: "error"` and `summary`.
+`--resume` ID), the only output on stdout is a `result` with `type`, `status: "error"`, `error_code` and `summary`.
+An unmatched session returns `session_not_found`, an ambiguous prefix `session_not_unique`, and an active
+session `session_busy`. Check the selected session store before retrying. Never assume a new session is equivalent.
 After the `session` event (for example, a busy session), the startup error result also includes `session`.
-Both cases omit `model` and `usage`. An interrupted turn ends with `status: "interrupted"` (exit 130).
+Both cases omit `model`, `usage` and `run_usage`. An interrupted turn ends with `status: "interrupted"` (exit 130).
 
 `schema` is 1. It goes up when an event changes its meaning or loses a field; new events and new fields do not
 change it, so ignore what you do not know.
