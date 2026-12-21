@@ -14,7 +14,7 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, BinaryIO, Iterator
 
 try:
     import fcntl
@@ -1059,6 +1059,21 @@ def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     return dirs
 
 
+def _skill_lines(source: BinaryIO) -> Iterator[str]:
+    remaining = 64 * 1024
+    encoding = "utf-8-sig"
+    while remaining:
+        # Limit readline itself so a single long line cannot exceed the scan budget.
+        line = source.readline(remaining)
+        if not line:
+            return
+        remaining -= len(line)
+        if not remaining and not line.endswith(b"\n"):
+            return  # A truncated field could give the skill a different name.
+        yield line.decode(encoding, errors="replace")
+        encoding = "utf-8"
+
+
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
     """Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
     description. One entry per name; a later directory (the project's) replaces an earlier one (the person's)."""
@@ -1073,8 +1088,8 @@ def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:
             try:
                 if not f.is_file():
                     continue
-                with f.open(encoding="utf-8-sig", errors="replace") as source:
-                    meta = front_matter(source)
+                with f.open("rb") as source:
+                    meta = front_matter(_skill_lines(source))
             except OSError:
                 continue
             name = meta.get("name") or f.parent.name
