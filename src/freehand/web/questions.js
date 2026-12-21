@@ -60,7 +60,7 @@ function showQuestion(request) {
       });
     }
     for (let i = 0; i < total; i++) {
-      const tab = button("✓ Submit", "", () => go(i));
+      const tab = button(i === questions.length ? "Review" : "", "", () => go(i));
       if (i === page) tab.setAttribute("aria-current", "step");
       tabs.append(tab);
     }

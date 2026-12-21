@@ -15,12 +15,23 @@ def start(page):
     page.wait_for("document.querySelector('#questions .question-option') !== null")
 
 
+def assert_tabs(page, current, *labels):
+    tabs = page.eval("Array.from(document.querySelectorAll('#questions .question-tabs button'), "
+                     "tab => [tab.textContent, tab.getAttribute('aria-current')])")
+    assert tabs == [[label, "step" if i == current else None] for i, label in enumerate(labels)]
+
+
 def test_review_edit_and_submit_in_the_browser(tmp_path, chrome_page):
     page = chrome_page
     srv = FakeResponses([[ask(CHOICE, MULTI)], [say("Received.")]])
     httpd = e2e._serve_page(tmp_path, srv, page)
     try:
         start(page)
+        assert_tabs(page, 0, "☐ Layout", "☐ Reports", "Review")
+        ui.click(page, ".question-tabs button:last-child")
+        assert_tabs(page, 2, "☐ Layout", "☐ Reports", "Review")
+        assert page.eval("document.querySelector('.question-next').textContent") == "Submit answers"
+        ui.click(page, ".question-tabs button:first-child")
         assert page.eval("$('composer').hidden && $('questions').innerText.includes('Which layout?')")
         page.wait_for("$('log').textContent.includes('Waiting for your answer')")
         page.call("Page.reload")
@@ -32,14 +43,18 @@ def test_review_edit_and_submit_in_the_browser(tmp_path, chrome_page):
         ui.click(page, ".question-notes")
         page.call("Input.insertText", {"text": "More padding"})
         ui.click(page, ".question-option:nth-child(2)")
+        assert_tabs(page, 1, "☑ Layout", "☐ Reports", "Review")
         ui.click(page, ".question-option")
+        assert_tabs(page, 1, "☑ Layout", "☑ Reports", "Review")
         ui.click(page, ".question-option:nth-child(2)")
         ui.click(page, ".question-other")
         page.call("Input.insertText", {"text": "Yearly"})
         ui.key(page, "Enter")
         assert page.eval("$('questions').innerText.includes('Daily, Weekly, Yearly')")
+        assert_tabs(page, 2, "☑ Layout", "☑ Reports", "Review")
         assert len(srv.requests) == 1
         ui.click(page, ".question-review")
+        assert_tabs(page, 0, "☑ Layout", "☑ Reports", "Review")
         assert page.eval("document.querySelector('.question-notes').value") == "More padding"
         ui.key(page, "Enter")
         ui.key(page, "Tab")
@@ -62,6 +77,7 @@ def test_narrow_page_custom_text_and_cancel(tmp_path, chrome_page):
     try:
         page.set_viewport(390, 720)
         start(page)
+        assert_tabs(page, 0, "☐ Layout")
         assert page.eval("$('questions').scrollWidth <= $('questions').clientWidth")
         ui.review_screenshots(page, "question-narrow")
         ui.click(page, ".question-other")
