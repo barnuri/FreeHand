@@ -23,7 +23,7 @@ uv run freehand --provider copilot
 For an installed release that includes this feature:
 
 ```bash
-uv tool install --python 3.12 'freehand-ai[copilot]'
+uv tool install --python 3.15 'freehand-ai[copilot]'
 freehand login copilot --default
 ```
 
