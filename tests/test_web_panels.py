@@ -78,12 +78,14 @@ def test_models_runs_the_same_picker_without_an_extra_menu_entry():
     commands = source[source.index("const COMMANDS ="):source.index("let fileQuery")]
     assert run(commands + """
         let picks = 0;
+        const chosen = [];
         function pickModelAndEffort() { picks++; }
+        async function chooseModel(name) { chosen.push(name); }
         const view = {commands: []};
         function notice() {}
-        [runCommand('/model'), runCommand('/models'), runCommand('/models foo'), picks,
-         COMMANDS.map(c => c[0]).filter(name => name.startsWith('/mo'))]
-    """) == ["ran", "ran", "ran", 3, ["/model"]]
+        [runCommand('/model'), runCommand('/models'), runCommand('/models foo'), runCommand('/model  bar baz '),
+         picks, chosen, COMMANDS.map(c => c[0]).filter(name => name.startsWith('/mo'))]
+    """) == ["ran", "ran", "ran", "ran", 2, ["foo", "bar baz"], ["/model"]]
 
 
 def model_label(name: str) -> str:

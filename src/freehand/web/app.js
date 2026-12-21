@@ -4600,6 +4600,11 @@ function runCommand(text) {
   const word = text.split(/\s/)[0];
   const name = word === "/models" ? "/model" : word;
   const found = COMMANDS.find((c) => c[0] === name);
+  const arg = text.slice(word.length).trim();
+  if (found && name === "/model" && arg) {
+    Promise.resolve(chooseModel(arg)).catch((err) => notice(err.message));
+    return "ran";
+  }
   if (found) { found[2](); return "ran"; }
   if (view.commands.some((c) => `/${c.name}` === name.toLowerCase())) return "message";
   if (name.slice(1).includes("/") || name === "/") return "message";
