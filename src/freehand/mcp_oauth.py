@@ -110,18 +110,44 @@ def entry(name: str, url: str) -> dict[str, Any] | None:
 
 
 def forget(name: str) -> bool:
-    data = _load()
-    if name not in data:
-        return False
-    del data[name]
-    _save(data)
-    return True
+    with _locked():
+        data = _load()
+        if name not in data:
+            return False
+        del data[name]
+        _save(data)
+        return True
 
 
 # ---- http --------------------------------------------------------------------------------------------------------- #
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _validate_url(url: str) -> None:
+    if not isinstance(url, str) or re.search(r"[\x00-\x20\x7f\\#]", url):
+        raise OAuthError("invalid OAuth URL")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        raise OAuthError("invalid OAuth host or port") from None
+    if not parts.hostname or parts.username is not None or port == 0:
+        raise OAuthError("OAuth URLs require a host without user information and a valid port")
+    if parts.scheme == "http" and re.fullmatch(r"(?:127\.0\.0\.1|\[::1\])(?::[0-9]+)?", parts.netloc):
+        return
+    if parts.scheme != "https":
+        raise OAuthError("OAuth requires HTTPS except on 127.0.0.1 or [::1]")
+
+
 def _fetch(url: str, form: dict[str, str] | None = None, js: dict[str, Any] | None = None,
            headers: dict[str, str] | None = None, timeout: float = 30.0) -> tuple[int, Any, Any]:
     """(status, response headers, parsed JSON or None). An HTTP error status is returned, not raised."""
+    _validate_url(url)  # Also covers token endpoints saved by older versions.
     head = {"Accept": "application/json", "User-Agent": f"freehand/{__version__}", **(headers or {})}
     body = None
     if form is not None:
@@ -130,7 +156,7 @@ def _fetch(url: str, form: dict[str, str] | None = None, js: dict[str, Any] | No
         body, head["Content-Type"] = json.dumps(js).encode(), "application/json"
     req = urllib.request.Request(url, data=body, headers=head, method="POST" if body is not None else "GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             status, hdrs, raw = resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as exc:
         status, hdrs, raw = exc.code, exc.headers, exc.read()
@@ -186,6 +212,7 @@ def _param(header: str, key: str) -> str | None:
 
 def discover(url: str, header: str = "") -> dict[str, Any]:
     """Where to sign in: {"issuer", "authorization_endpoint", "token_endpoint", "registration_endpoint", "scope"}."""
+    _validate_url(url)
     parts = urllib.parse.urlparse(url)
     root, path = f"{parts.scheme}://{parts.netloc}", parts.path.rstrip("/")
     resource = [u for u in (_param(header, "resource_metadata"),
@@ -195,17 +222,28 @@ def discover(url: str, header: str = "") -> dict[str, Any]:
     for candidate in resource:
         status, _, meta = _fetch(candidate)
         if status == 200 and isinstance(meta, dict) and meta.get("authorization_servers"):
-            issuer = str(meta["authorization_servers"][0]).rstrip("/")
+            servers = meta["authorization_servers"]
+            if not isinstance(servers, list):
+                raise OAuthError("expected a list of OAuth authorization servers")
+            issuer = servers[0]
+            _validate_url(issuer)
+            if "?" in issuer:
+                raise OAuthError("the OAuth issuer cannot contain a query")
             scopes = [str(s) for s in meta.get("scopes_supported") or []]
             break
-    ip = urllib.parse.urlparse(issuer)
+    ip = urllib.parse.urlsplit(issuer)
     iroot, ipath = f"{ip.scheme}://{ip.netloc}", ip.path.rstrip("/")
     urls = [f"{iroot}/.well-known/{kind}{ipath}" for kind in ("oauth-authorization-server", "openid-configuration")]
-    urls += [f"{iroot}/.well-known/oauth-authorization-server", f"{issuer}/.well-known/openid-configuration"]
+    urls += [f"{iroot}/.well-known/oauth-authorization-server", f"{iroot}{ipath}/.well-known/openid-configuration"]
     for candidate in dict.fromkeys(urls):
         status, _, meta = _fetch(candidate)
         if status == 200 and isinstance(meta, dict) and meta.get("authorization_endpoint") \
                 and meta.get("token_endpoint"):
+            if meta.get("issuer") != issuer:
+                raise OAuthError("the authorization server metadata does not match the discovered issuer")
+            for key in ("authorization_endpoint", "token_endpoint", "registration_endpoint"):
+                if key in meta:
+                    _validate_url(meta[key])
             methods = meta.get("code_challenge_methods_supported")
             if methods is not None and "S256" not in methods:
                 raise OAuthError(f"{issuer} does not support PKCE with S256, which the sign-in needs")

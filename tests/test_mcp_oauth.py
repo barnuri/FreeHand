@@ -1,14 +1,17 @@
 """`freehand mcp login`: an MCP server that asks for OAuth, against a fake one on localhost (no real network)."""
 from __future__ import annotations
 
+import io
 import json
 import stat
 import threading
 import unittest
 import urllib.parse
 import urllib.request
+import urllib.response
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -29,6 +32,67 @@ class TestBearerChallenge(unittest.TestCase):
         headers = Message()
         headers.add_header("WWW-Authenticate", 'BearerExtra realm="tools, Bearer hidden"')
         self.assertEqual("", mcp_oauth.bearer_challenge(headers))
+
+
+class TestOAuthPolicy(unittest.TestCase):
+    issuer = "https://example.test/oauth/"
+    resource = "https://example.test/mcp"
+
+    def discover(self, **changes):
+        metadata = {"issuer": self.issuer, "authorization_endpoint": self.issuer + "authorize",
+                    "token_endpoint": self.issuer + "token", **changes}
+        responses = [(200, {}, {"authorization_servers": [self.issuer]}), (200, {}, metadata)]
+        with patch.object(mcp_oauth, "_fetch", side_effect=responses):
+            return mcp_oauth.discover(self.resource)
+
+    def test_discovery_requires_exact_issuer_and_safe_endpoints(self):
+        self.assertEqual(self.issuer, self.discover()["issuer"])
+        for key, value in [("issuer", None), ("issuer", self.issuer.rstrip("/")),
+                           ("authorization_endpoint", "javascript:void(0)"),
+                           ("token_endpoint", "http://example.test/token"),
+                           ("registration_endpoint", "https://example.test/register#fragment")]:
+            with self.subTest(key=key, value=value), self.assertRaises(mcp_oauth.OAuthError):
+                self.discover(**{key: value})
+
+    def test_only_literal_loopback_allows_http(self):
+        for host in ("127.0.0.1", "[::1]"):
+            url = f"http://{host}:8080/token"
+            self.assertEqual(url, self.discover(token_endpoint=url)["token_endpoint"])
+        for url in ("http://localhost", "http://127.0.0.2", "https://user@example.test", "https://example.test#",
+                    "http://[::1", "http://127.0.0.1:65536", "https:///missing-host"):
+            with self.subTest(url=url), patch.object(mcp_oauth._OPENER, "open") as send:
+                with self.assertRaises(mcp_oauth.OAuthError):
+                    mcp_oauth.discover(self.resource, f'Bearer resource_metadata="{url}"')
+                send.assert_not_called()
+
+    def test_invalid_issuer_stops_discovery(self):
+        response = (200, {}, {"authorization_servers": ["http://example.test"]})
+        with patch.object(mcp_oauth, "_fetch", return_value=response) as fetch:
+            with self.assertRaises(mcp_oauth.OAuthError):
+                mcp_oauth.discover(self.resource)
+            fetch.assert_called_once()
+
+    def test_redirects_stop_at_first_response(self):
+        headers = Message()
+        headers["Location"] = "http://example.test/other"
+        for form in (None, {}):
+            response = urllib.response.addinfourl(io.BytesIO(), headers, self.issuer, 302)
+            response.msg = "Found"
+            with patch.object(mcp_oauth._OPENER, "_open", side_effect=[response]) as send:
+                self.assertEqual(302, mcp_oauth._fetch(self.issuer, form=form)[0])
+                send.assert_called_once()
+
+    def test_logout_locks_the_whole_update(self):
+        events = Mock()
+        with patch.object(mcp_oauth, "_locked") as lock, patch.object(mcp_oauth, "_load", events.load), \
+                patch.object(mcp_oauth, "_save", events.save):
+            lock.return_value.__enter__.side_effect = events.enter
+            lock.return_value.__exit__.side_effect = events.exit
+            events.exit.return_value = False
+            events.load.return_value = {"docs": {}, "other": {}}
+            self.assertTrue(mcp_oauth.forget("docs"))
+            events.save.assert_called_once_with({"other": {}})
+            self.assertEqual(["enter", "load", "save", "exit"], [c[0] for c in events.mock_calls])
 
 
 class FakeServer:
