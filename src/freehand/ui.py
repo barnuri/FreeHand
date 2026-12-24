@@ -40,9 +40,9 @@ from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
-from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, session,
-                      style, tui, usercommands)
-from freehand.runtime import auth, providers
+from freehand import (__version__, attachments, brand, cli, connections, export, hooks, inputs, meter, questions,
+                      session, style, tui, usercommands)
+from freehand.runtime import auth, osutil, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -76,6 +76,8 @@ COMMAND_GROUPS = [
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
+        "/add-dir": "add a folder to @ file completion",
+        "/remove-dir": "remove an additional folder from @ file completion",
         "/theme": "dark or light colours, or auto (the terminal's)",
         "/vim": "vim keys in the input, or back to the usual ones",
         "/mouse": "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)",
@@ -653,6 +655,8 @@ class Renderer:
         """What the model is doing right now, for the activity line: the reasoning step under way by its title,
         else writing, running a command, or thinking. A call tried again counts down to its next attempt and says
         why; a call nothing has come back for yet says it waits for the server (no model thinks without a byte)."""
+        if self.tool and self.tool[0] == "request_user_input":
+            return "Asking a question"
         if self.tool and self.tool[0] == "bash":
             return "Running"
         if self.retrying:
@@ -1026,6 +1030,9 @@ class Renderer:
     def tool_start(self, name: str, args: dict[str, Any]) -> None:
         self.close_line()
         self.tool, self.phase, self.phase_t0 = (name, args), "tool", time.time()
+        if name == "request_user_input":
+            self.end_group()
+            return
         if self.live and name == "bash":
             g = self.group
             if g is None:
@@ -1049,6 +1056,11 @@ class Renderer:
         self.spinner.stop()
         self.tool, self.phase, self.phase_t0 = None, "thinking", time.time()
         self.tool_file, self.heard = None, True
+        if name == "request_user_input":
+            status, detail = questions.receipt(result)
+            if status != "Asked":
+                self.notice(detail, "dim" if status else "err")
+            return
         if name == "bash" and self.live and self.group:
             g = self.group
             running = [c for c in g.calls if c["result"] is None]
@@ -1236,6 +1248,8 @@ class Renderer:
             self.interrupted()
         elif k == "turn_end" and entry.get("status") not in (None, "replied", "done"):
             self.close_turn(Text(f"{entry['status']}: {entry.get('summary') or ''}".rstrip(": "), style="err"))
+        elif k == "request_user_input" and entry.get("result"):
+            self.tool_end(k, entry["args"], entry["result"]["result"])
         elif k == "bash" and entry.get("stopped") and not entry.get("result") and "_truncated" not in entry["args"]:
             self.tool_start("bash", entry["args"])          # stopped with Esc: "Ran … · stopped", as it read live
             self.tool_end("bash", entry["args"], STOPPED)
@@ -1310,6 +1324,7 @@ class Interactive:
         self.turn_t0 = 0.0
         self.queued: list[str] = []
         self.queue_lock = threading.RLock()
+        self.question_boxes: dict[Path, questions.Questions] = {}
         self.sent_as: dict[str, str] = {}       # a queued message as typed -> as the model gets it (@ expanded)
         self.images: dict[int, tuple[str, bytes]] = {}
         self.image_paths: dict[int, str] = {}          # an image pasted as a file: its path, for the history
@@ -1333,9 +1348,20 @@ class Interactive:
         if first and self.setup_due:
             self.prefill = first
 
-    def open(self, session_dir: Path) -> None:
+    def end_session(self) -> None:
+        hooks.run_event("on_session_end", {"session": self.dir.name, "cwd": str(self.cwd)}, cwd=self.cwd)
+
+    def open(self, session_dir: Path, *, cwd: Path | None = None) -> None:
+        if hasattr(self, "dir"):
+            self.end_session()
+        if cwd is not None:
+            self.cwd = cwd
         self.dir = session_dir
         self.agent = Agent(session_dir)
+        if session_dir not in self.question_boxes:
+            self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
+        self.questions = self.question_boxes[session_dir]
+        self.agent.user_input = self.questions
         self.agent.log_to_stderr = False
         self.agent.login_hint = "/login"           # a failed sign-in is fixed from here, without leaving
         self.agent.observer = self.observe
@@ -1511,8 +1537,9 @@ class Interactive:
     def interrupt(self) -> None:
         if self.busy:
             self.stopping = True
-            self.refresh()
             self.agent.cancel()
+            self.questions.clear()
+            self.refresh()
 
     def _wait_snapshot(self) -> None:
         snap = self._last_snap
@@ -1545,7 +1572,8 @@ class Interactive:
     def paste_image(self) -> str | None:
         data = inputs.clipboard_image()
         if not data:
-            self.flash("No image on the clipboard (Cmd+V pastes text)")
+            hint = " (Cmd+V pastes text)" if sys.platform == "darwin" else ""
+            self.flash("No image on the clipboard" + hint)
             return None
         token = self.add_image(data, "clipboard")
         return token + " " if token else None
@@ -1584,10 +1612,14 @@ class Interactive:
             self.prompt.flash(text)
 
     # ---- loop ------------------------------------------------------------------------------------------------------- #
+    def file_project(self) -> Path | None:
+        project = session.project_path(session.info(self.dir))
+        return Path(project) if project else None
+
     def make_prompt(self) -> tui.InputArea:
         auth.home().mkdir(parents=True, exist_ok=True)
         settings = session.load_settings()
-        area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd),
+        area = tui.InputArea(self, commands=COMMANDS, files=inputs.FileIndex(self.cwd, project=self.file_project()),
                              history=inputs.ProjectHistory(str(auth.home() / "history"), self.cwd), style=self.style,
                              needs_arg=NEEDS_ARG, input=self.pt_input, output=self.pt_output, log=self.log,
                              vim=settings.get("editor_mode") == "vim")
@@ -1711,6 +1743,7 @@ class Interactive:
                     sys.stdout.write(tui.MARKS.sub("", line.rsplit("\r", 1)[-1]) + "\x1b[0m\n")
                 sys.stdout.flush()
                 Console(highlight=False).print(Text(self.goodbye(), style="dim"), soft_wrap=True)
+            self.end_session()
 
     def goodbye(self) -> str:
         """The line left in the terminal: what the session used, and how to come back to it."""
@@ -1928,6 +1961,15 @@ class Interactive:
                 for c in commands}
         return {**COMMANDS, **mine}
 
+    def send_answer(self, text: str) -> None:
+        # The answer is literal user text, not a slash command, shell command or file mention.
+        if self.busy:
+            self.queued.append(text)
+            self.agent.queue_message(text)
+        else:
+            self.renderer.user(text)
+            self.start_turn(text)
+
     def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
@@ -1935,7 +1977,14 @@ class Interactive:
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
 
+        def finish() -> None:
+            self.return_pending()
+            self.stopping = False
+            self.renderer.close_line()
+            self.busy = False
+
         def work() -> None:
+            finished = False
             try:
                 message: str | None = text
                 attached = images or []
@@ -1945,17 +1994,17 @@ class Interactive:
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
-                        if leftovers:
-                            self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(message)
+                        if not leftovers:
+                            finished = True
+                            finish()
+                            return
+                        self.queued.clear()
+                    message = "\n\n".join(leftovers)
+                    self.renderer.user(message)
             finally:
-                with self.queue_lock:
-                    self.return_pending()
-                    self.stopping = False
-                    self.renderer.close_line()
-                    self.busy = False
+                if not finished:
+                    with self.queue_lock:
+                        finish()
                 self.refresh()
 
         self.worker = threading.Thread(target=work, name="freehand-turn", daemon=True)
@@ -2118,7 +2167,7 @@ class Interactive:
     def set_session_config(self, key: str, value: Any) -> None:
         self.agent.cfg[key] = value
         path = self.dir / "config.json"
-        cfg = json.loads(path.read_text(encoding="utf-8"))
+        cfg = json.loads(osutil.read_text(path))
         cfg[key] = value
         session._atomic_write_json(path, cfg)
 
@@ -2171,7 +2220,7 @@ class Interactive:
     def messages(self) -> list[dict[str, Any]]:
         """Each message that started a turn: where the transcript stood before it, and the files' checkpoint."""
         try:
-            return json.loads((self.dir / "messages.json").read_text(encoding="utf-8"))
+            return json.loads(osutil.read_text((self.dir / "messages.json")))
         except (FileNotFoundError, ValueError):
             return []
 
@@ -2210,7 +2259,8 @@ class Interactive:
         text = shown[pick]["text"]
         cut = self.cut_point(record, text, sum(1 for f in firsts[:pick] if f == firsts[pick]))
         changes: list[tuple[str, str]] = []
-        if record and record.get("commit") and not self.snaps.disabled:
+        if (record and record.get("commit") and not self.snaps.disabled
+                and self.snaps.has_checkpoint(record["commit"])):
             try:
                 changes = self.snaps.changes_since(record["commit"])
             except SnapshotError:
@@ -2233,17 +2283,18 @@ class Interactive:
         if "code" in what and record:
             try:
                 try:
-                    self.snaps.restore_to(record["commit"])
+                    self.snaps.restore_to(record["commit"], require_end=True)
                 except SnapshotConflict as exc:
                     if not self.overwrite_ok(exc):
                         return
-                    self.snaps.restore_to(record["commit"], force=True)
+                    self.snaps.restore_to(record["commit"], require_end=True, force=True)
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
         if "conversation" in what and cut is not None:
             self.agent.items = self.agent.items[:cut]
             self.agent.save_transcript()
+            self.questions.clear()
             self.agent.journal("rewind", users=pick)
             self.agent.save_meta()
             self.save_messages(records[:max(pick - offset, 0)])
@@ -2434,6 +2485,33 @@ class Interactive:
         grid.add_row("Session", short_path(self.dir))
         self.renderer.info(grid)
 
+    def additional_directory(self, arg: str, *, remove: bool) -> None:
+        project = self.file_project()
+        if project is None:
+            self.say("Open a project to manage additional folders.", "dim")
+            return
+        if not arg:
+            paths = session.additional_directories(project)
+            if remove:
+                if not paths:
+                    self.say("No additional folders.", "dim")
+                    return
+                pick = self.select("Remove a folder from @ completion", [(str(p), "") for p in paths])
+                if not isinstance(pick, int):
+                    return
+                arg = str(paths[pick])
+            else:
+                arg = self.ask("Add a folder to @ completion", default=str(self.cwd)) or ""
+                if not arg:
+                    return
+        try:
+            paths = session.set_additional_directory(project, self.cwd, arg, remove=remove)
+        except ValueError as exc:
+            self.say(str(exc), "err")
+            return
+        self.say("Additional folders for @ completion:\n" + "\n".join(map(str, paths)) if paths
+                 else "No additional folders.", "dim")
+
     def command(self, text: str) -> str | None:
         cmd, _, arg = text.partition(" ")
         arg = arg.strip()
@@ -2443,6 +2521,8 @@ class Interactive:
             self.undo()
         elif cmd == "/help":
             self.help()
+        elif cmd in ("/add-dir", "/remove-dir"):
+            self.additional_directory(arg, remove=cmd == "/remove-dir")
         elif cmd == "/model":
             if not arg:
                 models = self.models()
@@ -2579,10 +2659,11 @@ class Interactive:
         elif cmd == "/status":
             self.status()
         elif cmd == "/context":
-            editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+            editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or (
+                "notepad" if sys.platform == "win32" else "vi")
             path = self.dir / "transcript.json"
             before = path.read_bytes() if path.exists() else b""
-            subprocess.call(shlex.split(editor) + [str(path)])
+            subprocess.call(osutil.resolve_command(osutil.split_command(editor) + [str(path)]))
             if self.log is not None:              # the editor may have left the alternate screen
                 sys.stdout.write("\x1b[?1049h")
                 sys.stdout.flush()
@@ -2813,7 +2894,7 @@ class Interactive:
             return False
         before = self.dir
         d = session.create(self.cwd, interactive=True, overrides=self.permissions())
-        cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        cfg = json.loads(osutil.read_text((d / "config.json")))
         usable = session.credentials_problem(cfg) is None
         discard(before if usable else d)
         if usable:
@@ -2983,6 +3064,8 @@ class Interactive:
         and, when it has one, its conversation. Inline (no full screen) the terminal keeps what it printed, so a
         rule sets the new one apart."""
         r = self.renderer
+        if self.prompt is not None:
+            self.prompt.files = inputs.FileIndex(self.cwd, project=self.file_project())
         r.close_line()
         r.end_group()
         r.in_turn = r.in_reply = False
@@ -3052,14 +3135,12 @@ class Interactive:
                             self.say(f"Not deleted: {exc}", "err")
                 continue
             chosen = found[pick]
-            self.open(chosen["path"])
-            self.forget_inputs()
             where = Path(str(chosen.get("cwd") or self.cwd))
             moved = where != self.cwd and where.is_dir()
+            self.open(chosen["path"], cwd=where if moved else self.cwd)
+            self.forget_inputs()
             if moved:                                        # its folder: commands and @ files are there
-                self.cwd = where
                 if self.prompt is not None:
-                    self.prompt.files = inputs.FileIndex(where)
                     history = self.prompt.buffer.history
                     if isinstance(history, inputs.ProjectHistory):
                         history.cwd = str(where)
@@ -3362,7 +3443,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
     agent.log_to_stderr = False
     # Agent.__init__ keeps DEFAULT_CONFIG["workdir"] ("/app") until start()/run() reads config.json.
     try:
-        saved_cfg = json.loads((session_dir / "config.json").read_text(encoding="utf-8"))
+        saved_cfg = json.loads(osutil.read_text((session_dir / "config.json")))
     except (OSError, ValueError):
         saved_cfg = {}
     workdir = Path((saved_cfg.get("workdir") if isinstance(saved_cfg, dict) else None) or Path.cwd())
@@ -3391,7 +3472,7 @@ def run_headless(session_dir: Path, *, console: Console, json_out: Any = None, m
             status, summary = str(agent.meta["status"]), agent.meta.get("finish_summary")
         else:
             agent.start()
-            agent.cfg.update(overrides or {})
+            session.apply_run_overrides(agent.cfg, overrides or {})
             problem = session.credentials_problem(agent.cfg)
             if problem:
                 console.print(Text(problem))

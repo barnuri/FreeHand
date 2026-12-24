@@ -32,7 +32,6 @@ import os
 import random
 import re
 import shutil
-import signal
 import socket
 import ssl
 import subprocess
@@ -46,17 +45,13 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None  # type: ignore[assignment]
-
 try:                                   # imported as freehand.runtime.agent
     from . import auth as _auth
     from . import providers as _providers
     from . import compaction as _compaction
     from . import progress as _progress
     from . import shellenv as _shellenv
+    from . import osutil as _osutil
     from . import calltrace as _trace
     from . import imagefiles as _images
 except ImportError:                    # run as a script (container mode): its own directory holds the siblings
@@ -66,6 +61,7 @@ except ImportError:                    # run as a script (container mode): its o
     import compaction as _compaction  # noqa: E402
     import progress as _progress  # noqa: E402
     import shellenv as _shellenv  # noqa: E402
+    import osutil as _osutil  # noqa: E402
     import calltrace as _trace  # noqa: E402
     import imagefiles as _images  # noqa: E402
 # Re-exported: the stream helpers live with the providers.
@@ -191,7 +187,7 @@ def gateway_prices(cfg: dict[str, Any]) -> dict[str, Any]:
 def cached_pricing(model: str) -> dict[str, Any] | None:
     """Per-token pricing from models.json (populated by `freehand models --sync`), when not in PRICING."""
     try:
-        data = json.loads((_auth.home() / "models.json").read_text(encoding="utf-8"))
+        data = json.loads(_osutil.read_text((_auth.home() / "models.json")))
         models = data.get("models") if isinstance(data, dict) else None
         if not isinstance(models, dict):
             return None
@@ -369,7 +365,7 @@ def sha(data: bytes) -> str:
 
 def read_json(path: Path, default: Any) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(_osutil.read_text(path))
     except FileNotFoundError:
         return default
 
@@ -378,7 +374,7 @@ def write_json(path: Path, data: Any) -> bytes:
     raw = (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(raw)
-    os.replace(tmp, path)
+    _osutil.replace(tmp, path)
     return raw
 
 
@@ -511,6 +507,15 @@ def _edit_tokens(value: Any, out: list[tuple[str, str]]) -> None:
             _edit_tokens(value.get("content"), out)
     elif value is not None:
         out.append(("o", json.dumps(value)))
+
+
+def _image_message(item: dict[str, Any]) -> bool:
+    """A user image with optional text, independent of the journal's label limit and image deduplication."""
+    if item.get("role") != "user" or item.get("type") not in (None, "message"):
+        return False
+    parts: list[tuple[str, str]] = []
+    _edit_tokens(item.get("content"), parts)
+    return any(k == "i" for k, _ in parts) and all(k in ("i", "t") for k, _ in parts)
 
 
 def viewed_images(before: list[Any], after: list[Any]) -> list[dict[str, int]] | None:
@@ -806,11 +811,15 @@ class Agent:
         except Exception:  # noqa: BLE001
             self.user = "the current user"
         self.provider: Any = _providers.get(None)
+        self.user_input: Any = None  # only interfaces that can collect answers install this tool
         self._interactive = True
 
     @property
     def tools(self) -> list[dict[str, Any]]:
-        return tool_specs(self.user, interactive=self._interactive)
+        specs = tool_specs(self.user, interactive=self._interactive)
+        if self._interactive and self.user_input is not None:
+            specs.append(self.user_input.spec)
+        return specs
 
     # ---- files -------------------------------------------------------------------------------------------------- #
     def log(self, msg: str) -> None:
@@ -849,10 +858,7 @@ class Agent:
             self._cancel.set()
             proc, resp, abort = self._proc, self._resp, self._abort
         if proc is not None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            _osutil.kill_tree(proc)
         if abort is not None:
             try:
                 abort()
@@ -860,8 +866,12 @@ class Agent:
                 pass
         elif resp is not None:
             try:
-                resp.fp.raw._sock.shutdown(socket.SHUT_RDWR)   # unblocks a read that is waiting on the network
+                sock = resp.fp.raw._sock
             except Exception:  # noqa: BLE001
+                sock = None
+            if sock is not None:
+                _osutil.abort_socket(sock)                     # unblocks a read that is waiting on the network
+            else:
                 try:
                     resp.close()
                 except Exception:  # noqa: BLE001
@@ -895,16 +905,19 @@ class Agent:
             self.observe("delivered", text=text, steered=True)
 
     def unqueue(self, text: str) -> bool:
-        """Take back the latest matching message, unless the live transport may already have it."""
+        return self.withdraw_pending(text) is not None
+
+    def withdraw_pending(self, text: str) -> list[dict[str, Any]] | None:
+        """Take back the latest matching message. An empty list means text only, None means not withdrawn."""
         with self._inbox_lock:
             for i in range(len(self._inbox) - 1, -1, -1):
                 queued, images = self._inbox[i]
                 if queued == text:
-                    if self._steer is not None and not images:
-                        return False
+                    if self._steer is not None and not images:  # the live transport may already have it
+                        return None
                     del self._inbox[i]
-                    return True
-            return False
+                    return images
+            return None
 
     def take_pending(self, limit: int | None = None) -> list[tuple[str, list[dict[str, Any]]]]:
         """Take queued messages with their image parts, in delivery order."""
@@ -971,6 +984,8 @@ class Agent:
         # the API whose format transcript.json is in.
         self.prompt = (raw.decode("utf-8").replace("{transcript_path}", str(self.h / "transcript.json"))
                        .replace("{image_part}", self.provider.image_part))
+        if self._interactive and self.user_input is not None:
+            self.prompt = self.prompt.replace("Tool: bash.", "Tools: bash, request_user_input.", 1)
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
@@ -1060,8 +1075,8 @@ class Agent:
             shutil.copyfile(self.h / "transcript.json", self.state_dir / "transcript.last_good.json")
 
     def load_transcript_if_edited(self, when: str = "before the call") -> None:
-        """Adopt an edited transcript.json. Items appended since the file was written (this turn's model output and tool
-        results, when the edit happened mid-turn through bash) are kept after the edited items."""
+        """Adopt an edited transcript.json and keep the current turn's unsaved output. An append-only image edit
+        follows that output so it preserves the conversation prefix of reasoning already generated."""
         p = self.h / "transcript.json"
         try:
             raw = p.read_bytes()
@@ -1078,20 +1093,22 @@ class Agent:
             return
         before = self.saved_len
         old = self.items[:before]
+        viewed = viewed_images(old, items) if when != "between turns" else None
+        extra = items[before:]
+        append_view = (when == "mid-turn" and bool(extra) and items[:before] == old
+                       and all(_image_message(item) for item in extra))
         self.trace.edit(self.meta["turn"], when, old, items)
-        self.items = items + tail
+        self.items = self.items + extra if append_view else items + tail
         self.transcript_sha = sha(raw)
         self.edited_pending = True
         self.meta["transcript_edits"] += 1
-        kept = f"; the {len(tail)} items of the current turn were appended after them" if tail else ""
+        kept = f"; the {len(tail)} items of the current turn were appended after them" if tail and not append_view else ""
         self.notes.append(f"[harness] loaded your edited transcript.json ({before} -> {len(items)} items{kept}).")
         # tokens: the context before the edit (the last request's real input, or the previous edit's estimate when
         # two edits come before the next request), and an estimate of the edited context until the next request
         t0 = self.context_est or int(self.meta.get("last_context_tokens") or 0)
         t1, i0, i1 = estimate_tokens(t0, old, items)
         self.context_est = t1
-        # the model viewing images (adding them, as the prompt says to) rather than editing what it has seen
-        viewed = viewed_images(old, items) if when != "between turns" else None
         self.journal("transcript_edit", when=when, items_before=before, items_after=len(items), tail=len(tail),
                      bytes_before=self.saved_bytes, bytes_after=len(raw), tokens_before=t0 or None, tokens_after_est=t1,
                      images_before=i0, images_after=i1, viewed=viewed)
@@ -1159,13 +1176,13 @@ class Agent:
         p = self.h / "transcript.json"
         if not p.exists():
             return bool(meta)
-        raw = p.read_bytes()
+        raw = _osutil.read_bytes(p)
         try:
             self.items = self._transcript_items(raw)
             self.transcript_sha = sha(raw)
         except (ValueError, KeyError):
             good = self.state_dir / "transcript.last_good.json"
-            self.items = self._transcript_items(good.read_bytes())
+            self.items = self._transcript_items(_osutil.read_bytes(good))
             self.transcript_sha = ""
         self.saved_len = len(self.items)
         # A crash can leave the conversation on disk before its counters. Missing spend isn't zero spend.
@@ -1435,10 +1452,23 @@ class Agent:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
+    def _gateway_rates(self, model: str, known: dict[str, Any]) -> dict[str, Any] | None:
+        key = (model, self.cfg.get("api_base"), str(self.cfg.get("gateway")))
+        found = gateway_prices(self.cfg).get(model)
+        if isinstance(found, dict):
+            # An unlisted cache rate is the model's known one, else the input rate: never free.
+            rates = {"cached_input": known.get("cached_input", found["input"]), **found}
+            if long := found.get("long"):
+                rates["long"] = {"cached_input": (known.get("long") or {}).get("cached_input", long["input"]), **long}
+            self._priced = (key, rates)
+        # A running session keeps its rates when the 24-hour cache expires.
+        last = getattr(self, "_priced", None)
+        return last[1] if last and last[0] == key else None
+
     def _rates(self, inp: int) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
-        pr = (self.cfg.get("pricing_per_token") or gateway_prices(self.cfg).get(model)
-              or PRICING.get(base_model(model)) or cached_pricing(model) or {})
+        known = PRICING.get(base_model(model)) or cached_pricing(model) or {}
+        pr = self.cfg.get("pricing_per_token") or self._gateway_rates(model, known) or known
         return pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr
 
     def account(self, resp: dict[str, Any], *, keepalive: bool = False) -> None:
@@ -1637,37 +1667,33 @@ class Agent:
             if blocked:
                 return f"bash: blocked by hook: {blocked}"
         t1 = now()
-        shell = shutil.which("bash") or shutil.which("sh") or "bash"
+        shell = _osutil.find_bash()
+        if shell is None:
+            if _osutil.WINDOWS:
+                return f"bash: {_osutil.NO_BASH}; the command was not run"
+            shell = "bash"
         with open(outfile, "wb") as f:
             f.write(f"$ {cmd}\n".encode())
             f.flush()
-            argv = [shell, "-lc", cmd]
-            p = subprocess.Popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
-                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+            env = _osutil.bash_env(env)
+            argv = _osutil.bash_argv(shell, cmd, env)
+            p = _osutil.popen(argv, cwd=cwd, stdout=f, stderr=subprocess.STDOUT,
+                              stdin=subprocess.DEVNULL, env=env)
             with self._cancel_lock:
                 self._proc = p
                 cancelled = self._cancel.is_set()
             if cancelled:
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
+                _osutil.kill_tree(p)
             killed = False
             try:
                 rc = self._wait_command(p, timeout)
             except KeyboardInterrupt:          # the person interrupted: the command's own session never sees Ctrl-C
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _osutil.kill_tree(p)
                 p.wait()
                 raise
             except subprocess.TimeoutExpired:
                 killed = True
-                try:
-                    os.killpg(p.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                _osutil.kill_tree(p)
                 rc = p.wait()
             finally:
                 with self._cancel_lock:
@@ -1700,12 +1726,12 @@ class Agent:
         deadline = time.monotonic() + timeout
         interval = self.cfg.get("cache_keepalive_s")
         if not self._last_wire or type(interval) not in (int, float) or not 0 < interval < 300:
-            return p.wait(timeout=timeout)
+            return _osutil.wait(p, timeout=timeout)
         rates = self._rates(self.meta["last_context_tokens"])
         read = float(rates.get("cached_input") or 0)
         write = float(rates.get("cache_write", rates.get("input")) or 0)
         if not 0 < read < write:
-            return p.wait(timeout=timeout)
+            return _osutil.wait(p, timeout=timeout)
         # A refresh is only useful while its cost is less than the write it can save.
         cap = self.cfg.get("cache_keepalive_max")
         stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
@@ -1715,7 +1741,7 @@ class Agent:
             if not self._last_wire or due >= deadline - time.monotonic():
                 break
             try:
-                return p.wait(timeout=due)
+                return _osutil.wait(p, timeout=due)
             except subprocess.TimeoutExpired:
                 pass
             after = self.meta["cost_usd"] + self._last_cache_tokens * read
@@ -1730,7 +1756,7 @@ class Agent:
             except Exception as exc:  # noqa: BLE001 -- even failure to start the worker must not abandon the process
                 self._last_wire = None
                 self.log(f"prompt cache keep-alive failed ({exc.__class__.__name__})")
-        return p.wait(timeout=max(0.0, deadline - time.monotonic()))
+        return _osutil.wait(p, timeout=max(0.0, deadline - time.monotonic()))
 
     def _refresh_cache(self, p: subprocess.Popen, deadline: float) -> None:
         # Only the command's owner updates the session. A stalled request must never delay killing the process.
@@ -1769,19 +1795,21 @@ class Agent:
     @contextlib.contextmanager
     def _session_lock(self) -> Iterator[None]:
         """Advisory lock per session directory so two processes (e.g. CLI and Web) cannot corrupt one session."""
-        if fcntl is None:
+        if not _osutil.can_lock():
             yield
             return
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        with open(self.state_dir / "session.lock", "a+") as f:
+        path = _osutil.session_lock_path(self.h, _auth.home())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a+") as f:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _osutil.lock(f, blocking=False)
             except BlockingIOError:
                 raise SessionBusy(f"session {self.h.name} is already running in another Freehand process") from None
             try:
                 yield
             finally:
-                fcntl.flock(f, fcntl.LOCK_UN)
+                _osutil.unlock(f)
 
     # ---- loop ----------------------------------------------------------------------------------------------------------- #
     def status_line(self) -> str:
@@ -1899,7 +1927,10 @@ class Agent:
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
         # A session can move between an interactive interface and a headless script.
-        self._interactive = interactive
+        if self._interactive != interactive:
+            self._interactive = interactive
+            if self.user_input is not None:
+                self.load_prompt()
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1966,7 +1997,7 @@ class Agent:
                                      "stopped to avoid repeated summary charges. " + self.failure_text(exc))
                 last_good = self.state_dir / "transcript.last_good.json"
                 if self.edited_pending and exc.rejects_transcript_edit() and last_good.is_file():
-                    self.items = json.loads(last_good.read_text(encoding="utf-8"))["items"]
+                    self.items = json.loads(_osutil.read_text(last_good))["items"]
                     reason = f"HTTP {exc.status}" if exc.status in (400, 422) else "stream validation"
                     self.append_note(f"[harness] the API rejected your edited transcript ({reason}); "
                                      f"the last accepted transcript was restored. Error: {exc.body[:1500]}")
@@ -2028,11 +2059,19 @@ class Agent:
                 self.save_meta()
                 return "stopped_refusal", refused
             new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
+            transformations = resp.get("input_transformations")
+            if transformations:                           # reasoning/thinking blocks the API dropped (e.g. after edits)
+                self.journal("input_transformations", entries=transformations)
+            prune = None
+            if isinstance(transformations, list) and transformations:
+                prune = getattr(self.provider, "prune_transformations", None)
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
                 self.items.extend(item for item in new_items if item.get("role") == "user")
+                if prune is not None:  # No new reasoning was kept, but the retry must honor input removals.
+                    prune(self.items, transformations)
                 self.save_transcript()
                 self.save_meta()
                 if empty_replies >= 3:
@@ -2053,8 +2092,6 @@ class Agent:
                 self.notes.append(f"[harness] the model response was cut off: {json.dumps(resp.get('incomplete_details'))}")
             if reply:
                 self.journal("assistant", text=reply)
-            if resp.get("input_transformations"):        # Anthropic: thinking blocks the API dropped (e.g. after edits)
-                self.journal("input_transformations", entries=resp["input_transformations"])
             for k, call in enumerate(calls, 1):
                 self._check_cancel()
                 name = call.get("name")
@@ -2073,6 +2110,9 @@ class Agent:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif name == "request_user_input" and interactive and self.user_input is not None:
+                            result = self.user_input(args, self._check_cancel)
+                            self.journal("tool_result", tool=name, result=result)
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
@@ -2086,6 +2126,12 @@ class Agent:
             if calls and self.cfg.get("provider") == _providers.COPILOT:
                 self.context_est = m["last_context_tokens"] + _compaction.estimate(self.items[response_start:])
             self.load_transcript_if_edited(when="mid-turn")   # edited through bash during this turn: keep the edit
+            if prune is not None:
+                new_ids = {
+                    it["id"] for it in new_items
+                    if isinstance(it, dict) and it.get("type") == "reasoning" and isinstance(it.get("id"), str)
+                }
+                prune(self.items, transformations, new_ids)
             self.flush_notes()                                 # so transcript.json is exactly what the next call sends
             if self.cfg.get("status_line", True):
                 self.append_note(self.status_line())

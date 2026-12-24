@@ -68,3 +68,13 @@ def test_missing_cache_rates_are_not_derived_from_input():
     rates = session.listed_rates({"input_usd_per_1m": 2, "output_usd_per_1m": 10})
     assert rates == {"input": 2e-6, "output": 1e-5}
     assert session.listed_rates({**PRICE, "cache_read_usd_per_1m": "x"}) is None
+
+
+def test_unlisted_cache_rate_is_not_free_and_running_session_keeps_rates(listing, tmp_path):
+    del listing[0]["llm_hub_price"]["cache_read_usd_per_1m"]
+    session.priced_models(None, BASE)
+    agent = Agent(tmp_path)
+    agent.cfg = {"model": MODEL, "gateway": {"api_base": BASE}}
+    assert agent._rates(100)["cached_input"] == 2e-6
+    os.utime(gateway_price_path(BASE), (1, 1))
+    assert agent._rates(100)["cached_input"] == 2e-6
