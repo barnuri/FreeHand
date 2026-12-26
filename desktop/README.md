@@ -27,10 +27,11 @@ These actions use the shared local server API, so they also work in `freehand we
 
 ## Supported platforms
 
-Desktop release builds target **macOS (Apple Silicon and Intel)** and **Linux x64** (AppImage, deb and rpm).
+Desktop release builds target **macOS (Apple Silicon and Intel)**, **Linux x64** (AppImage, deb and rpm) and
+**Windows x64** (Preview).
 RPM packages are intended for Fedora users; the build matrix does not test every Linux distribution.
-**Windows x64 Preview** is available from source. The desktop release matrix does not build it yet. From a local
-checkout on Windows run `npm ci` and `npm run dist` in `desktop/` to build an unsigned installer for local use.
+The Windows installer, `Freehand-Setup-VERSION.exe`, is unsigned and part of preview releases only. To build one for
+local use, run `npm ci` and `npm run dist` in `desktop/` on Windows; its name starts with `Freehand-Beta-Setup-`.
 Sessions on Windows need [Git for Windows](https://git-scm.com/download/win); see [docs/windows.md](../docs/windows.md).
 The CLI and web interface support macOS, Linux (including under WSL2) and Windows; WSL2 desktop GUI builds are not a
 release target. The published 0.1.1 macOS previews are ad-hoc signed, not Developer ID signed/notarized;
@@ -88,7 +89,10 @@ team signature. A click on the card opens its session.
 
 Build on the target OS/architecture so the bundled CLI matches Electron. Linux builds also need `rpmbuild` and xz:
 install `rpm xz-utils` with apt on Ubuntu, or `rpm-build xz` with dnf on Fedora. The release workflow installs these
-build tools on its Ubuntu x64 runner.
+build tools on its Ubuntu x64 runner. It bundles uv-managed Python 3.12 rather than the runner's system Python
+and checks the bundled CLI on Debian 12 (glibc 2.36) before creating installers. This check covers the CLI,
+not Electron or the desktop environment. To reproduce the build locally on Linux, export `UV_MANAGED_PYTHON=1`
+and `UV_PYTHON=3.12` before syncing the environment and building.
 
 ```bash
 npm run dist       # macOS dmg/zip, Linux AppImage/deb/rpm or Windows x64 NSIS, in desktop/dist/
@@ -139,7 +143,8 @@ release installers keep hardened runtime and notarization enabled. Do not distri
 
 ### Release and update channels
 
-The manual **Desktop release** workflow builds native macOS arm64/x64 and Linux artifacts only.
+The manual **Desktop release** workflow builds native macOS arm64/x64, Linux x64 and Windows x64 artifacts. On Windows
+it installs the app, starts it, reinstalls it and removes it. An installer that fails this check cannot be published.
 Signed macOS builds fail closed without `MAC_CSC_LINK`, `MAC_CSC_KEY_PASSWORD`, `APPLE_API_KEY_CONTENT`,
 `APPLE_API_KEY_ID`, and `APPLE_API_ISSUER` secrets. The key goes into a private file, not logs. The workflow verifies
 code signing and notarization before accepting signed artifacts. `allow_unsigned=true` is an explicit exception for
@@ -155,7 +160,7 @@ Neither channel installs an older or equal version. A channel is selected at bui
 suffix. There is no periodic background polling or download without confirmation. Downloading alone does not
 opt into installation on ordinary app quit.
 
-Publishing is an explicit workflow input and creates **one draft** after the shared CI checks and all three native
+Publishing is an explicit workflow input and creates **one draft** after the shared CI checks and all native
 builds succeed. The publishing job checks file hashes/sizes, combines both macOS architectures into `latest-mac.yml`,
 keeps AppImage, deb and RPM entries in `latest-linux.yml`, and uploads installers, ZIPs, blockmaps, metadata and desktop
 checksums together. It refuses to overwrite an existing release or a tag on another commit. Review the draft, keep its
@@ -175,6 +180,7 @@ startup; development windows do not check.
   Missing/unsupported packages link to the release page, never a package for another architecture.
 - Installed Linux x64 AppImage/deb builds use their matching native updater. Unpacked builds use manual downloads.
 - RPM builds offer the matching RPM download for manual installation with dnf; they do not switch package formats.
+- Windows builds offer the matching installer download. Close Freehand before running it.
 - Downloading and restarting each require a separate confirmation. **Later** keeps the downloaded update ready for
   another check during the current app session, without another download. Across app restarts, electron-updater's
   cache is reused and verified after checking the feed again; the app never silently installs a cached update.

@@ -3,7 +3,7 @@ import os
 
 import pytest
 
-from freehand import cli, session
+from freehand import cli, session, ui
 from freehand.runtime import auth
 from freehand.runtime.agent import Agent, gateway_price_path
 
@@ -78,3 +78,9 @@ def test_unlisted_cache_rate_is_not_free_and_running_session_keeps_rates(listing
     assert agent._rates(100)["cached_input"] == 2e-6
     os.utime(gateway_price_path(BASE), (1, 1))
     assert agent._rates(100)["cached_input"] == 2e-6
+
+
+def test_picker_prefers_the_listed_rate(listing):
+    session.priced_models(None, BASE)
+    listed = session.gateway_prices({"api_base": BASE})
+    assert ui.standard_prices([MODEL, "dynamic"], listed) == {MODEL: ["$2", "$0.1", "$2.5", "$10"]}
