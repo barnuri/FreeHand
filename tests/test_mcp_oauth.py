@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from freehand import cli, mcp_oauth, session
+from freehand.runtime import osutil
 
 
 class TestBearerChallenge(unittest.TestCase):
@@ -93,6 +94,18 @@ class TestOAuthPolicy(unittest.TestCase):
             self.assertTrue(mcp_oauth.forget("docs"))
             events.save.assert_called_once_with({"other": {}})
             self.assertEqual(["enter", "load", "save", "exit"], [c[0] for c in events.mock_calls])
+
+
+def test_login_serializes_updates_without_direct_fcntl_import():
+    # Keep the platform lock available even when the caller cannot import fcntl, as on Windows.
+    path = mcp_oauth.store_path().with_name("mcp-oauth.lock")
+    with patch.dict("sys.modules", {"fcntl": None}), mcp_oauth._locked():
+        with mcp_oauth._locked():
+            pass
+        with path.open("a+b") as other, pytest.raises(BlockingIOError):
+            osutil.lock(other, blocking=False)
+    with path.open("a+b") as other:
+        osutil.lock(other, blocking=False)
 
 
 class FakeServer:
@@ -201,7 +214,8 @@ def test_the_first_call_signs_in_by_itself_and_the_token_is_then_used_and_renewe
     form = fake.token_forms[0]
     assert form["grant_type"] == "authorization_code" and form["code_verifier"] and form["resource"] == fake.url
     path = mcp_oauth.store_path()
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if not osutil.WINDOWS:  # Windows only exposes a read-only attribute through chmod.
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert "tok-1" not in json.dumps(session.load_settings())          # config.json never holds a token
 
     assert cli.main(["mcp", "tools", "docs"]) == 0 and capsys.readouterr().out == "search  Search.\n"
@@ -248,6 +262,25 @@ def test_a_401_that_is_not_an_oauth_challenge_does_not_open_a_browser(fake, caps
     assert "HTTP 401" in capsys.readouterr().err and not opened and not fake.registered
 
 
+@pytest.mark.parametrize("can_refresh", [False, True])
+def test_proactive_renewal_failure_keeps_the_current_login_until_expiry(fake, can_refresh):
+    assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
+    assert cli.main(["mcp", "tools", "docs", "--timeout", "20"]) == 0
+    path = mcp_oauth.store_path()
+    saved = json.loads(path.read_text())
+    saved["docs"]["expires_at"] = 1030
+    if not can_refresh:
+        saved["docs"].pop("refresh_token")
+    path.write_text(json.dumps(saved))
+    fake.refresh_ok = False
+    with patch.object(mcp_oauth, "time") as clock:
+        clock.time.return_value = 1000
+        assert mcp_oauth.access_token("docs", fake.url) == saved["docs"]["access_token"]
+        assert len(fake.token_forms) == (2 if can_refresh else 1)
+        clock.time.return_value = 1030
+        assert mcp_oauth.access_token("docs", fake.url) is None
+
+
 def test_a_token_another_call_just_saved_is_used_instead_of_a_second_refresh(fake):
     assert cli.main(["mcp", "add", "docs", "--url", fake.url]) == 0
     assert cli.main(["mcp", "tools", "docs", "--timeout", "20"]) == 0
@@ -255,6 +288,12 @@ def test_a_token_another_call_just_saved_is_used_instead_of_a_second_refresh(fak
     token = mcp_oauth.renew("docs", fake.url, spec, stale="an-older-token", header="", say=print, signin=False)
     assert token == "tok-1" and len(fake.token_forms) == 1             # no refresh: it was already newer
     saved = json.loads(mcp_oauth.store_path().read_text())
+    saved["docs"]["expires_at"] = 1030
+    mcp_oauth.store_path().write_text(json.dumps(saved))
+    with patch.object(mcp_oauth, "time") as clock:
+        clock.time.return_value = 1000
+        other = mcp_oauth.renew("docs", fake.url, spec, stale="an-older-token", header="", say=print, signin=False)
+        assert other == token and len(fake.token_forms) == 1
     saved["docs"]["expires_at"] = 1                                    # an expired token is not "newer", whatever it is
     saved["docs"]["refresh_token"] = "refused"
     mcp_oauth.store_path().write_text(json.dumps(saved))

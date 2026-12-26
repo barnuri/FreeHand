@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from freehand import __version__
-from freehand.runtime import auth
+from freehand.runtime import auth, osutil
 
 STORE = "mcp-oauth.json"
 SKEW_S = 60.0                                      # renew a token this long before it expires
@@ -77,11 +77,6 @@ _held = threading.local()
 def _locked() -> Iterator[None]:
     """One process at a time renews or signs in: a rotating refresh token can be used once, and two calls that both
     find no sign-in should open the browser once. The second finds what the first saved."""
-    try:
-        import fcntl
-    except ImportError:                                    # no flock: the rare race stays, nothing else changes
-        yield
-        return
     if getattr(_held, "depth", 0):                         # this thread has it: flock on a second descriptor would wait
         yield                                              # for itself
         return
@@ -89,7 +84,7 @@ def _locked() -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        osutil.lock(fd)
         _held.depth = 1
         yield
     finally:
@@ -97,10 +92,10 @@ def _locked() -> Iterator[None]:
         os.close(fd)
 
 
-def _fresh(saved: dict[str, Any]) -> bool:
-    """Whether a saved token is good for use now: no expiry is known, or it is not near."""
+def _valid_for(saved: dict[str, Any], seconds: float = 0) -> bool:
+    """A missing expiry is treated as valid until the server says otherwise."""
     expires = saved.get("expires_at")
-    return not isinstance(expires, (int, float)) or expires - time.time() > SKEW_S
+    return not isinstance(expires, (int, float)) or expires > time.time() + seconds
 
 
 def entry(name: str, url: str) -> dict[str, Any] | None:
@@ -374,13 +369,20 @@ def access_token(name: str, url: str, spec: dict[str, Any] | None = None) -> str
     saved = entry(name, url)
     if saved is None:
         return None
-    if _fresh(saved):
+    if _valid_for(saved, SKEW_S):
         return str(saved["access_token"])
     with _locked():
         saved = entry(name, url)                           # another call may have renewed it while this one waited
         if saved is None:
             return None
-        return str(saved["access_token"]) if _fresh(saved) else refresh(name, url, spec)
+        if not _valid_for(saved, SKEW_S):
+            token = refresh(name, url, spec)
+            if token:
+                return token
+            # A failed refresh may have taken the rest of the token's lifetime.
+            if not _valid_for(saved):
+                return None
+        return str(saved["access_token"])
 
 
 def renew(name: str, url: str, spec: dict[str, Any], stale: str | None, header: str,
@@ -389,7 +391,7 @@ def renew(name: str, url: str, spec: dict[str, Any], stale: str | None, header: 
     new token if there is one, else a renewed one, else, when allowed, a new sign-in. None if nothing works."""
     with _locked():
         saved = entry(name, url)
-        if saved is not None and saved["access_token"] != stale and _fresh(saved):
+        if saved is not None and saved["access_token"] != stale and _valid_for(saved):
             return str(saved["access_token"])
         token = refresh(name, url, spec)
         if token or not signin:
