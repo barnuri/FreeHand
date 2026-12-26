@@ -12,7 +12,7 @@ import freehand
 
 try:
     import fcntl
-except ImportError:                                  # pragma: no cover  (native Windows, where Freehand does not run)
+except ImportError:                                  # pragma: no cover  (native Windows: no lock, so no automatic updates)
     fcntl = None  # type: ignore[assignment]
 
 LIMIT_S = 600                                        # an installer that takes longer hangs, and is stopped

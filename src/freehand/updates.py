@@ -54,11 +54,15 @@ def _within_a_day(at: Any) -> bool:
     return isinstance(at, (int, float)) and 0 <= time.time() - at < DAY_S
 
 
+def _checked_today(state: dict[str, Any]) -> bool:
+    return _within_a_day(state.get("checked"))
+
+
 def _claim_check() -> bool:
     """Take today's check. One of several sessions gets it: the lock covers the look and the write."""
     with session._settings_lock():
         state = _state()
-        if _within_a_day(state.get("checked")):
+        if _checked_today(state):
             return False
         session._atomic_write_json(auth.home() / "update.json", {**state, "checked": time.time()})
         return True
@@ -86,18 +90,22 @@ def _tried_today() -> bool:
 
 
 def _command(release: str | None = None) -> list[str] | None:
-    return cli.update_command(Path(sys.prefix), Path(freehand.__file__), release)
+    where = Path(sys.prefix), Path(freehand.__file__)
+    return cli.update_command(*where) if release is None else cli.update_command(*where, release)
 
 
-def mode() -> str:
-    """"auto", "notify" or "off". A source checkout and the desktop app's bundle are not updated from here; an
-    installation that follows a source is notified but not updated automatically."""
-    setting = session.load_settings().get("auto_update")
-    if setting is False or os.environ.get("FREEHAND_NO_UPDATE_CHECK") or _command() is None:
-        return "off"
-    if setting is True and _command(newer() or "0") is not None:
-        return "auto"
-    return "notify"
+def enabled() -> bool:
+    """Not turned off by the person, and not a source checkout, which `freehand update` cannot upgrade."""
+    return (session.load_settings().get("update_check") is not False
+            and not os.environ.get("FREEHAND_NO_UPDATE_CHECK")
+            and _command() is not None)
+
+
+def auto() -> bool:
+    """Whether to install too. Not on Windows, which has no lock here and cannot replace a running launcher; nor for
+    an installation that follows a source, which is only notified."""
+    return (sys.platform != "win32" and session.load_settings().get("auto_update") is True and enabled()
+            and _command(newer() or "0") is not None)
 
 
 def newer(*, require_fresh: bool = False) -> str | None:
@@ -112,7 +120,7 @@ def newer(*, require_fresh: bool = False) -> str | None:
 
 def check_later() -> threading.Thread | None:
     """Ask for the latest release in the background, at most once a day. The next start shows what it finds."""
-    if mode() == "off" or _within_a_day(_state().get("checked")):
+    if not enabled() or _checked_today(_state()):
         return None
 
     def work() -> None:
@@ -132,10 +140,10 @@ def check_later() -> threading.Thread | None:
 
 def notice() -> str | None:
     """The line for the start of a session."""
-    latest, how = newer(), mode()
-    if latest is None or how == "off":
+    latest = newer()
+    if latest is None or not enabled():
         return None
-    if how == "auto" and newer(require_fresh=True) == latest and not _tried_today():
+    if auto() and newer(require_fresh=True) == latest and not _tried_today():
         return f"Freehand {latest} is available and will be installed when this session ends"
     return f"Freehand {latest} is available: freehand update"
 
@@ -177,7 +185,7 @@ def install() -> None:
     under a thread the session left behind, would mix two versions. Nothing is installed while another Freehand runs
     from the same files, and one that starts meanwhile waits for the installer."""
     latest = newer(require_fresh=True)
-    if latest is None or mode() != "auto" or _tried_today():
+    if latest is None or not auto() or _tried_today():
         return
     cmd = _command(latest)
     if cmd is None:

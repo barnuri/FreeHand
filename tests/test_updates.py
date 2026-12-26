@@ -21,6 +21,167 @@ from freehand import __version__, cli, installation, mcp, session, ui, updates
 from repl_driver import Driver, wait_until
 
 NEWER = "999.0.0"
+posix = pytest.mark.skipif(sys.platform == "win32", reason="automatic updates are not offered on Windows")
+
+
+@pytest.fixture
+def publish(tmp_path, monkeypatch):
+    """An installation that can be updated, and a release index on disk; returns a function that publishes a release."""
+    index = tmp_path / "index.json"
+    monkeypatch.delenv("FREEHAND_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.setattr(updates, "INDEX", index.as_uri())
+    monkeypatch.setattr(cli, "update_command", lambda prefix, package: ["uv", "tool", "upgrade", cli.DIST])
+
+    def publish(version):
+        index.write_text(json.dumps({"info": {"version": version}}), encoding="utf-8")
+    publish(NEWER)
+    return publish
+
+
+def check():
+    thread = updates.check_later()
+    if thread:
+        thread.join(10)
+        assert not thread.is_alive()
+    return thread is not None
+
+
+def test_a_newer_release_is_named_with_the_command_that_installs_it(publish):
+    assert updates.notice() is None                          # nothing is known before the first check
+    assert check()
+    assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
+
+
+@pytest.mark.parametrize("version", [__version__, "0.0.1", "999.0.0rc1", "999.0\x1b[31m", "", None, 999])
+def test_a_release_that_is_not_newer_or_not_a_plain_version_is_not_offered(publish, version):
+    publish(version)
+    assert check()
+    assert updates.notice() is None
+
+
+def test_versions_compare_as_numbers(publish, monkeypatch):
+    monkeypatch.setattr(updates, "__version__", "0.1.9")
+    publish("0.1.10")
+    check()
+    assert "0.1.10" in updates.notice()
+
+
+def test_trailing_zeros_do_not_make_a_new_release(publish, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(updates, "__version__", "1.2")
+    publish("1.2.0.0")
+    assert check()
+    assert updates.notice() is None
+
+
+def test_oversized_cached_version_does_not_interrupt_startup(publish, isolated_home) -> None:
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    state = {"latest": "9" * 5000 + ".0"}
+    (isolated_home / "update.json").write_text(json.dumps(state), encoding="utf-8")
+    assert updates.notice() is None
+    assert check()
+    assert NEWER in updates.notice()
+
+
+def test_the_check_runs_once_a_day(publish, monkeypatch):
+    assert check()
+    assert not check()
+    now = time.time()
+    monkeypatch.setattr(updates.time, "time", lambda: now + updates.DAY_S + 1)
+    assert check()
+
+
+def test_sessions_that_start_together_check_once(publish, monkeypatch):
+    asked, urlopen = [], updates.urllib.request.urlopen
+
+    def count(*args, **kwargs):
+        asked.append(args)
+        return urlopen(*args, **kwargs)
+    monkeypatch.setattr(updates.urllib.request, "urlopen", count)
+    barrier = threading.Barrier(4)
+    claim = updates._claim_check
+
+    def together():                                          # every session has passed the first look by now
+        barrier.wait(10)
+        return claim()
+    monkeypatch.setattr(updates, "_claim_check", together)
+    monkeypatch.setattr(updates, "_checked_today", lambda state, real=updates._checked_today:
+                        threading.current_thread() is not threading.main_thread() and real(state))
+    threads = [updates.check_later() for _ in range(4)]
+    for thread in threads:
+        thread.join(10)
+    assert len(asked) == 1
+
+
+def test_a_failed_check_is_silent_and_waits_for_the_next_day(publish, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(updates, "INDEX", (tmp_path / "missing.json").as_uri())
+    assert check()
+    assert updates.notice() is None
+    assert not check()
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == ""
+
+
+def test_a_slow_index_does_not_delay_the_start(publish, monkeypatch):
+    answer = threading.Event()
+
+    def slow(*args, **kwargs):
+        answer.wait(10)
+        raise OSError("offline")
+    monkeypatch.setattr(updates.urllib.request, "urlopen", slow)
+    thread = updates.check_later()                           # returns while the index has not answered
+    try:
+        assert thread.is_alive() and thread.daemon
+    finally:
+        answer.set()
+        thread.join(10)
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"checked": "x", "latest": {}}'])
+def test_a_damaged_state_file_counts_as_no_check(publish, isolated_home, content):
+    isolated_home.mkdir(parents=True, exist_ok=True)
+    (isolated_home / "update.json").write_text(content, encoding="utf-8")
+    assert updates.notice() is None
+    assert check()
+    assert updates.notice()
+
+
+@pytest.mark.parametrize("how", ["setting", "variable", "checkout"])
+def test_turned_off_there_is_no_check_and_no_line(publish, monkeypatch, how):
+    check()
+    assert updates.notice()
+    if how == "setting":
+        session.write_settings({"update_check": False})
+    if how == "variable":
+        monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")
+    if how == "checkout":
+        monkeypatch.setattr(cli, "update_command", lambda prefix, package: None)
+    monkeypatch.setattr(updates, "DAY_S", 0)
+    assert not check()
+    assert updates.notice() is None
+
+
+def test_the_terminal_shows_the_line_and_checks_at_start(publish, isolated_home, tmp_path):
+    check()
+    state = isolated_home / "update.json"
+    state.write_text(json.dumps({"checked": 0, "latest": NEWER}), encoding="utf-8")
+    publish("999.0.1")
+    d = Driver(session.create(tmp_path, interactive=True, overrides={"auth": "none"}), tmp_path)
+    try:
+        wait_until(lambda: updates.newer() == "999.0.1", what="the check at start")
+        assert d.out.count(f"Freehand {NEWER} is available: freehand update") == 1
+    finally:
+        d.quit()
+
+
+def test_a_headless_run_does_not_check(publish, isolated_home, tmp_path, monkeypatch):
+    def refuse(*args):
+        raise AssertionError("a headless run must leave updates alone")
+    for name in ("check_later", "notice", "install"):
+        monkeypatch.setattr(updates, name, refuse)
+    session.write_settings({"auto_update": True})
+    monkeypatch.setattr(ui, "run_headless", lambda *args, **kwargs: (0, "done"))
+    assert cli.run_print("hello", tmp_path, {"auth": "none"}, True) == 0
+    assert not (isolated_home / "update.json").exists()
 
 
 @pytest.fixture
@@ -54,13 +215,6 @@ def configure(**settings):
     session.write_settings(settings)
 
 
-def check():
-    thread = updates.check_later()
-    if thread:
-        thread.join(10)
-    return thread is not None
-
-
 def installer(tmp_path, monkeypatch, body):
     script = tmp_path / "installer.py"
     script.write_text(body, encoding="utf-8")
@@ -75,54 +229,11 @@ def _daemon_answers(sock) -> bool:
         return False
 
 
-def test_a_newer_release_is_named_with_the_command_that_installs_it(installed):
-    assert updates.notice() is None                          # nothing is known before the first check
-    assert check()
-    assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
-
-
-@pytest.mark.parametrize("version", [__version__, "0.0.1", "999.0.0rc1", "999.0\x1b[31m", "", None, 999])
-def test_a_release_that_is_not_newer_or_not_a_plain_version_is_not_offered(installed, version):
-    installed(version)
-    check()
-    assert updates.notice() is None
-
-
-def test_versions_compare_as_numbers(installed, monkeypatch):
-    monkeypatch.setattr(updates, "__version__", "0.1.9")
-    installed("0.1.10")
-    check()
-    assert "0.1.10" in updates.notice()
-
-
-def test_the_check_runs_once_a_day(installed, monkeypatch):
-    assert check()
-    assert not check()
-    now = time.time()
-    monkeypatch.setattr(updates.time, "time", lambda: now + updates.DAY_S + 1)
-    assert check()
-
-
-def test_a_failed_check_is_silent_and_waits_for_the_next_day(installed, tmp_path, monkeypatch):
-    monkeypatch.setattr(updates, "INDEX", (tmp_path / "missing.json").as_uri())
-    assert check()
-    assert updates.notice() is None
-    assert not check()
-
-
-@pytest.mark.parametrize("content", ["not json", "[]", '{"checked": "x", "tried": [], "latest": {}}'])
-def test_a_damaged_state_file_counts_as_no_check(installed, isolated_home, content):
-    isolated_home.mkdir(parents=True, exist_ok=True)
-    (isolated_home / "update.json").write_text(content, encoding="utf-8")
-    assert updates.notice() is None
-    assert check()
-    assert updates.notice()
-
-
+@posix
 @pytest.mark.parametrize("how", ["setting", "variable", "checkout"])
 def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypatch, capsys, how):
     check()
-    configure(auto_update=how != "setting")
+    configure(auto_update=True, update_check=how != "setting")
     if how == "variable":
         monkeypatch.setenv("FREEHAND_NO_UPDATE_CHECK", "1")
     if how == "checkout":
@@ -134,6 +245,7 @@ def test_turned_off_there_is_no_check_no_line_and_no_update(installed, monkeypat
     assert capsys.readouterr().out == ""
 
 
+@posix
 @pytest.mark.parametrize("settings", [{}, {"auto_update": "notify"}, {"auto_update": "yes"}])
 def test_only_true_installs(installed, capsys, settings):
     configure(**settings)
@@ -143,6 +255,7 @@ def test_only_true_installs(installed, capsys, settings):
     assert capsys.readouterr().out == ""
 
 
+@posix
 def test_failed_refresh_keeps_manual_notice_but_blocks_install(installed, monkeypatch: pytest.MonkeyPatch,
                                                              tmp_path: Path) -> None:
     configure(auto_update=True)
@@ -157,18 +270,20 @@ def test_failed_refresh_keeps_manual_notice_but_blocks_install(installed, monkey
     assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
 
 
+@posix
 def test_an_installation_that_follows_a_source_is_only_notified(installed, monkeypatch, capsys):
     def command(prefix, package, release=None):
         return None if release is not None else ["uv", "tool", "upgrade", cli.DIST]
     monkeypatch.setattr(cli, "update_command", command)
     configure(auto_update=True)
     check()
-    assert updates.mode() == "notify"
+    assert not updates.auto()
     assert updates.notice() == f"Freehand {NEWER} is available: freehand update"
     updates.install()
     assert capsys.readouterr().out == ""
 
 
+@posix
 def test_a_relative_freehand_home_runs_the_update(installed, tmp_path, monkeypatch):
     installer(tmp_path, monkeypatch, "print('installed')")
     project = tmp_path / "project"
@@ -182,6 +297,7 @@ def test_a_relative_freehand_home_runs_the_update(installed, tmp_path, monkeypat
     assert log.parent == project.resolve() and log.read_text().strip() == "installed"
 
 
+@posix
 def test_an_automatic_update_asks_for_the_advertised_release(installed, tmp_path, monkeypatch, capsys):
     releases = []
 
@@ -196,6 +312,7 @@ def test_an_automatic_update_asks_for_the_advertised_release(installed, tmp_path
     assert "The update finished" in capsys.readouterr().out
 
 
+@posix
 def test_auto_update_has_finished_when_the_shell_is_back(installed, isolated_home, tmp_path, monkeypatch, capsys):
     # a session started while files are being replaced could load a mixture of versions
     installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
@@ -208,6 +325,7 @@ def test_auto_update_has_finished_when_the_shell_is_back(installed, isolated_hom
     assert f"Installing Freehand {NEWER}" in said and "The update finished" in said
 
 
+@posix
 def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed, isolated_home, tmp_path, monkeypatch,
                                                                      capsys):
     installer(tmp_path, monkeypatch, "import time; time.sleep(0.5); print('installed')")
@@ -219,6 +337,7 @@ def test_ctrl_c_returns_to_the_shell_and_leaves_the_installer_running(installed,
     wait_until(lambda: "installed" in updates._log().read_text(), what="the installer")
 
 
+@posix
 def test_a_suspended_waiter_does_not_hold_the_installation_lock(tmp_path):
     started, release = tmp_path / "started", tmp_path / "release"
     body = (f"import pathlib, time\npathlib.Path({str(started)!r}).touch()\n"
@@ -256,6 +375,7 @@ def another_freehand(folder, then):
                             stderr=subprocess.PIPE, text=True)
 
 
+@posix
 def test_nothing_is_installed_while_another_freehand_runs_from_the_same_files(installed, isolated_home, tmp_path,
                                                                              monkeypatch, capsys):
     installer(tmp_path, monkeypatch, "print('installed')")
@@ -273,6 +393,7 @@ def test_nothing_is_installed_while_another_freehand_runs_from_the_same_files(in
     assert "The update finished" in capsys.readouterr().out
 
 
+@posix
 def test_a_freehand_started_during_an_update_waits_and_starts_over(installed, isolated_home, tmp_path, monkeypatch):
     done = tmp_path / "done"
     installer(tmp_path, monkeypatch, f"import time; time.sleep(2); open({str(done)!r}, 'w').close()")
@@ -306,6 +427,7 @@ updates.install()
                             stderr=subprocess.PIPE, text=True)
 
 
+@posix
 def test_nothing_of_the_session_still_runs_while_its_files_are_replaced(isolated_home, tmp_path):
     beat, closed, seen = tmp_path / "beat", tmp_path / "closed", tmp_path / "seen"
     session_process = ending_session(tmp_path, f"""
@@ -330,6 +452,7 @@ print("session")
     assert seen.read_text() == "0 True"                      # no thread wrote, and what runs at exit had run
 
 
+@posix
 def test_a_session_keeps_updates_away_until_nothing_of_it_runs(isolated_home, tmp_path):
     # Another Freehand runs when the session ends, and is gone before the session's exit handlers are.
     probe = tmp_path / "probe"
@@ -354,6 +477,7 @@ atexit.register(closing)
     assert probe.read_text() == "kept away"
 
 
+@posix
 def test_installations_that_share_a_home_update_separately(installed, tmp_path, monkeypatch, capsys):
     installer(tmp_path, monkeypatch, "print('installed')")
     configure(auto_update=True)
@@ -372,6 +496,7 @@ def test_installations_that_share_a_home_update_separately(installed, tmp_path, 
     assert first.read_text().strip() == second.read_text().strip() == "installed"
 
 
+@posix
 @pytest.mark.parametrize("argv", [["--version"], ["-p", "hello"], ["sessions"]])
 def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, argv):
     class Started(Exception):
@@ -385,6 +510,7 @@ def test_every_command_keeps_updates_away_before_it_does_anything(monkeypatch, a
         start.main()
 
 
+@posix
 def test_installation_use_is_idempotent(tmp_path, monkeypatch):
     opened = []
 
@@ -405,6 +531,7 @@ def test_installation_use_is_idempotent(tmp_path, monkeypatch):
             os.close(fd)
 
 
+@posix
 @pytest.mark.parametrize("module", ["freehand", "freehand.cli"])
 def test_a_freehand_started_while_its_files_are_missing_waits_for_them(tmp_path, module):
     site = tmp_path / "site-packages"
@@ -425,6 +552,7 @@ def test_a_freehand_started_while_its_files_are_missing_waits_for_them(tmp_path,
     assert (process.returncode, out.strip(), err) == (0, f"freehand {__version__}", "")
 
 
+@posix
 def test_an_installer_that_hangs_is_stopped_and_lets_freehand_start(installed, isolated_home, tmp_path, monkeypatch,
                                                                    capsys):
     beat = tmp_path / "beat"
@@ -443,6 +571,7 @@ def test_an_installer_that_hangs_is_stopped_and_lets_freehand_start(installed, i
     assert size and beat.stat().st_size == size              # what the installer started is gone too
 
 
+@posix
 @pytest.mark.parametrize("where", ["nowhere", "installer"])
 def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_home, tmp_path, monkeypatch, capsys,
                                                            where):
@@ -463,6 +592,7 @@ def test_a_folder_that_cannot_be_locked_is_not_called_busy(installed, isolated_h
     assert capsys.readouterr().out == ""                     # said once a day
 
 
+@posix
 @pytest.mark.parametrize("route", ["directory", "PYTHONPATH"])
 def test_the_installer_never_imports_from_the_project(installed, isolated_home, tmp_path, monkeypatch, route):
     project = tmp_path / "project"
@@ -481,6 +611,7 @@ def test_the_installer_never_imports_from_the_project(installed, isolated_home, 
     assert log.strip() and "repository code ran" not in log
 
 
+@posix
 def test_the_installer_is_not_resolved_from_the_project(installed, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "update_command", lambda prefix, package, release=None: ["uv", "--version"])
     project, trusted = tmp_path / "project", tmp_path / "trusted"
@@ -506,6 +637,7 @@ def test_the_installer_is_not_resolved_from_the_project(installed, tmp_path, mon
     assert updates._trusted_which("./uv") is None
 
 
+@posix
 def test_an_idle_mcp_daemon_does_not_keep_an_update_waiting(installed, tmp_path, monkeypatch, capsys):
     installer(tmp_path, monkeypatch, "print('installed')")
     server = tmp_path / "mcp_server.py"
@@ -540,6 +672,7 @@ def test_an_idle_mcp_daemon_does_not_keep_an_update_waiting(installed, tmp_path,
             process.wait(timeout=10)
 
 
+@posix
 def test_an_active_mcp_daemon_keeps_the_installation_locked(installed, isolated_home, tmp_path, monkeypatch,
                                                           capsys):
     installer(tmp_path, monkeypatch, "print('installed')")
@@ -549,6 +682,7 @@ def test_an_active_mcp_daemon_keeps_the_installation_locked(installed, isolated_
                       f"from freehand import installation, mcp\n"
                       f"installation.folder = lambda: Path({str(tmp_path)!r})\n"
                       f"installation.use()\npath = mcp._socket_path('active', {{'command': 'x'}})\n"
+                      f"path.unlink(missing_ok=True)\n"   # a killed run can leave it in the shared temp folder
                       f"srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
                       f"srv.bind(str(path))\nsrv.listen(4)\nPath({str(ready)!r}).write_text('ready')\n"
                       f"conn, _ = srv.accept()\ntime.sleep(30)\n", encoding="utf-8")
@@ -569,26 +703,7 @@ def test_an_active_mcp_daemon_keeps_the_installation_locked(installed, isolated_
             process.wait(timeout=10)
 
 
-@pytest.fixture
-def together(monkeypatch):
-    """Run something in several sessions at once, each slow enough between reading the state and writing it."""
-    read = updates._state
-
-    def slow():
-        state = read()
-        time.sleep(0.1)
-        return state
-
-    def run(action):
-        monkeypatch.setattr(updates, "_state", slow)
-        threads = [threading.Thread(target=action) for _ in range(4)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(30)
-    return run
-
-
+@posix
 def test_sessions_that_end_together_install_once(isolated_home, tmp_path):
     ran = tmp_path / "ran"
     sessions = [ending_session(tmp_path, f"open({str(ran)!r}, 'a').write('x')",
@@ -605,17 +720,7 @@ def test_sessions_that_end_together_install_once(isolated_home, tmp_path):
     assert sum("The update finished" in text for text in said) == 1
 
 
-def test_sessions_that_start_together_check_once(installed, monkeypatch, together):
-    asked, urlopen = [], updates.urllib.request.urlopen
-
-    def count(*args, **kwargs):
-        asked.append(args)
-        return urlopen(*args, **kwargs)
-    monkeypatch.setattr(updates.urllib.request, "urlopen", count)
-    together(check)
-    assert len(asked) == 1
-
-
+@posix
 def test_an_update_that_failed_is_tried_again_the_next_day(installed, tmp_path, monkeypatch, capsys):
     installer(tmp_path, monkeypatch, "raise SystemExit(1)")
     configure(auto_update=True)
@@ -631,6 +736,7 @@ def test_an_update_that_failed_is_tried_again_the_next_day(installed, tmp_path, 
     assert "The update failed" in capsys.readouterr().out
 
 
+@posix
 def test_a_missing_installer_is_reported(installed, monkeypatch, capsys):
     monkeypatch.setattr(cli, "update_command",
                         lambda prefix, package, release=None: ["freehand-no-such-installer"])
@@ -640,6 +746,7 @@ def test_a_missing_installer_is_reported(installed, monkeypatch, capsys):
     assert "was not installed" in capsys.readouterr().out
 
 
+@posix
 def test_an_update_that_cannot_start_names_a_command_to_run(installed, monkeypatch, capsys):
     def fail(argv, env):
         raise OSError(errno.ENOMEM, "Cannot allocate memory")
@@ -653,18 +760,7 @@ def test_an_update_that_cannot_start_names_a_command_to_run(installed, monkeypat
                                        "memory). Run: freehand update\n")
 
 
-def test_the_terminal_shows_the_line_and_checks_at_start(installed, tmp_path):
-    check()
-    installed("999.0.1")
-    updates._save(checked=0)
-    d = Driver(session.create(tmp_path, interactive=True, overrides={"auth": "none"}), tmp_path)
-    try:
-        wait_until(lambda: updates.newer() == "999.0.1", what="the check at start")
-        assert d.out.count(f"Freehand {NEWER} is available: freehand update") == 1
-    finally:
-        d.quit()
-
-
+@posix
 def test_the_update_starts_after_the_session_has_ended(installed, tmp_path, monkeypatch):
     order = []
 
@@ -683,14 +779,3 @@ def test_the_update_starts_after_the_session_has_ended(installed, tmp_path, monk
     args = argparse.Namespace(resume=None, cont=False, first=None)
     assert cli.run_interactive(tmp_path, args, {}) == 0
     assert order == ["session", "install"]
-
-
-def test_a_headless_run_neither_checks_nor_updates(installed, tmp_path, monkeypatch):
-    def refuse(*args):
-        raise AssertionError("a headless run must leave updates alone")
-    for name in ("check_later", "notice", "install"):
-        monkeypatch.setattr(updates, name, refuse)
-    monkeypatch.setattr(ui, "run_headless", lambda *args, **kwargs: (0, "done"))
-    configure(auto_update=True)
-    assert cli.run_print("hello", tmp_path, {"auth": "none"}, True) == 0
-    assert not (session.settings_path().parent / "update.json").exists()
