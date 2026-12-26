@@ -19,8 +19,8 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.plain_text import PlainTextOutput
 from rich.console import Console
 
-from fakes import FakeResponses, say
-from freehand import cli, program_status, session, tui, ui
+from fakes import FakeResponses, call, say
+from freehand import cli, program_status, questions, session, tui, ui
 from freehand.runtime.agent import Cancelled
 from freehand.terminal_theme import ColorParser, TerminalTheme
 from pty_driver import Pty, environment
@@ -66,6 +66,95 @@ def test_encode_msg_caps_sanitized_first_line_at_512_chars():
     decoded = base64.b64decode(program_status.encode_msg("x" * 600 + "\nother")).decode("utf-8")
     assert decoded == "x" * 512
     assert program_status.encode_msg("  ok\n" + "y" * 600) == base64.b64encode(b"ok").decode("ascii")
+
+
+@pytest.mark.parametrize("msg, expected", [
+    ("a\tb", "a b"),
+    ("\x1b[31mfailed\x1b[0m: \x01bad\x00\x7f\x85", "failed: bad"),
+    ("\x1b]8;;http://x\x07link\x1b]8;;\x07 \x9b!", "link !"),
+    ("\x1b\x02", ""),
+])
+def test_encode_msg_strips_control_characters(msg, expected):
+    assert base64.b64decode(program_status.encode_msg(msg)).decode("utf-8") == expected
+
+
+def test_reports_bypass_the_shared_output_buffer():
+    out = RecordingOutput()
+    out.stdout = FakeTtyIO()
+    pstatus = program_status.ProgramStatus(output=out)
+    pstatus.on_status_reply("?")
+    worker = threading.Thread(target=pstatus.report, args=("working",))
+    worker.start()
+    worker.join(5)
+    assert out.stdout.getvalue() == program_status.format_report("working")
+    assert out.writes == []
+
+
+@pytest.mark.parametrize("reply", ["state=idle", "supported=1"])
+def test_reply_without_question_mark_is_not_support(reply):
+    assert program_status.record_probe_reply(f"\x1b]7501;{reply}\x1b\\".encode()) is False
+    out = RecordingOutput()
+    inp = SimpleNamespace(vt100_parser=Vt100Parser(lambda k: None))
+    seen: list[str] = []
+    theme = TerminalTheme(inp, out, lambda _t: None, status_reply=seen.append)
+    try:
+        inp.vt100_parser.feed(f"\x1b]7501;{reply}\x1b\\")
+        assert seen == []
+    finally:
+        theme.close()
+
+
+def test_menu_during_a_turn_is_not_blocked_but_a_waiting_question_is(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_PROGRAM_STATUS", "1")
+    session.save_setting("theme", "dark")
+    session.set_trust(tmp_path, True)
+    ask = call("request_user_input", 1, questions=[{"title": "Which name?"}], wait=True)
+    srv = FakeResponses([[ask], [say("ok")]])
+    try:
+        d = session.create(tmp_path, interactive=True, overrides={
+            "provider": "openai-responses", "api_base": srv.url, "api_key_env": "", "auth": "none",
+        })
+        with create_pipe_input() as inp:
+            out = RecordingOutput()
+            app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=100),
+                                 pt_input=inp, pt_output=out)
+            monkeypatch.setattr(app.snaps, "checkpoint", lambda label: None)
+            monkeypatch.setattr(tui, "select", lambda *a, **kw: 0)
+
+            def states():
+                return [decode_osc7501(w)["state"] for w in out.writes if w.startswith("\x1b]7501;state=")]
+
+            def scripted_loop(_patch):
+                app.start_turn("hi")
+                wait_until(lambda: app.questions.snapshot() and states()[-1] == "blocked")
+                blocked = decode_osc7501(out.writes[-1])
+                assert (blocked["kind"], blocked["msg_decoded"]) == ("question", "Which name?")
+                before = states()
+                app.select("Theme", [("dark", "")])
+                assert states() == before
+                app.questions.answer(app.questions.snapshot()[0]["id"], ["demo"])
+                wait_until(lambda: not app.busy)
+                assert states() == ["idle", "working", "blocked", "working", "done"]
+                return 0
+
+            monkeypatch.setattr(app, "loop", scripted_loop)
+            assert app.run() == 0
+    finally:
+        srv.close()
+
+
+def test_menu_opened_while_a_request_runs_keeps_working(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEHAND_PROGRAM_STATUS", "1")
+    app = SimpleNamespace(busy=True, program_status=program_status.ProgramStatus(output=RecordingOutput()))
+    assert ui.Interactive.report_blocked(app, "question", "Theme") is False
+    assert app.program_status.output.writes == []
+
+
+def test_non_waiting_question_does_not_block():
+    entered: list[str] = []
+    box = questions.Questions(threading.RLock(), lambda: None, lambda _t: None, blocks=entered.append)
+    box({"questions": [{"title": "Which?"}]}, lambda: None)
+    assert entered == []
 
 
 def test_format_report_wire_syntax_and_base64_msg():
@@ -120,7 +209,7 @@ def test_env_override_zero_disables_all_queries_and_reports(monkeypatch):
     inp = SimpleNamespace(vt100_parser=Vt100Parser(lambda k: None))
     pstatus = program_status.ProgramStatus(inp, out)
     pstatus.probe()
-    pstatus.on_status_reply("state=idle")
+    pstatus.on_status_reply("?")
     pstatus.report("working")
     pstatus.report("done")
     assert out.writes == []
@@ -143,7 +232,7 @@ def test_late_reply_after_da1_recovers_and_emits_current_state():
         assert keys == []
 
         # Late OSC 7501 reply arrives later -> recovers and immediately emits current state ("working")
-        inp.vt100_parser.feed("\x1b]7501;state=idle\x1b\\")
+        inp.vt100_parser.feed("\x1b]7501;?:states=idle,working\x1b\\")
         assert keys == []
         assert len(out.writes) == 2
         assert decode_osc7501(out.writes[-1]) == {"state": "working", "app": "freehand"}
@@ -179,9 +268,9 @@ def test_color_parser_splits_and_pasted_osc7501():
 def test_record_probe_reply_requires_7501_before_da1():
     assert program_status.record_probe_reply(b"\x1b]11;rgb:0/0/0\x1b\\\x1b[?62;22c") is False
     program_status.reset_detection()
-    assert program_status.record_probe_reply(b"\x1b[?62;22c\x1b]7501;idle\x1b\\") is False
+    assert program_status.record_probe_reply(b"\x1b[?62;22c\x1b]7501;?\x1b\\") is False
     program_status.reset_detection()
-    assert program_status.record_probe_reply(b"\x1b]7501;idle\x1b\\\x1b[?62;22c") is True
+    assert program_status.record_probe_reply(b"\x1b]7501;?\x1b\\\x1b[?62;22c") is True
 
 
 def test_interactive_lifecycle_states_blocked_error_abort_and_clear(tmp_path, monkeypatch):
@@ -329,12 +418,12 @@ class StatusTerminal(Pty):
                         def delayed():
                             time.sleep(0.15)
                             try:
-                                os.write(self.master, b"\x1b]7501;state=idle\x1b\\")
+                                os.write(self.master, b"\x1b]7501;?\x1b\\")
                             except OSError:
                                 pass
                         threading.Thread(target=delayed, daemon=True).start()
                 elif g == b"\x1b]7501;?\x1b\\" and not self.late:
-                    os.write(self.master, b"\x1b]7501;state=idle\x1b\\")
+                    os.write(self.master, b"\x1b]7501;?\x1b\\")
             pending = pending[end:][-64:]
 
 

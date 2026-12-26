@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
@@ -1378,7 +1379,8 @@ class Interactive:
         self.dir = session_dir
         self.agent = Agent(session_dir)
         if session_dir not in self.question_boxes:
-            self.question_boxes[session_dir] = questions.Questions(self.queue_lock, self.refresh, self.send_answer)
+            self.question_boxes[session_dir] = questions.Questions(
+                self.queue_lock, self.refresh, self.send_answer, blocks=self.question_blocks)
         self.questions = self.question_boxes[session_dir]
         self.agent.user_input = self.questions
         self.agent.log_to_stderr = False
@@ -2221,51 +2223,69 @@ class Interactive:
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
 
+    def report_blocked(self, kind: str, title: str) -> bool:
+        """Report a menu as blocking, unless a turn is running: the model does not wait for it."""
+        if self.busy:
+            return False
+        self.program_status.push_blocked(kind, title)
+        return True
+
+    @contextlib.contextmanager
+    def question_blocks(self, title: str) -> Iterator[None]:
+        """The model asked with wait set: the turn goes no further until the person answers."""
+        self.program_status.push_blocked("question", title)
+        try:
+            yield
+        finally:
+            self.program_status.pop_blocked()
+
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, status_kind: str = "question", **more: Any) -> Any:
         self.asking = title
-        self.program_status.push_blocked(status_kind, title)
+        blocked = self.report_blocked(status_kind, title)
         try:
             return tui.select(title, rows, style=self.style, subtitle=subtitle, initial=initial, filterable=filterable,
                               input=self.pt_input, output=self.pt_output, log=self.log, **more)
         finally:
             self.asking = None
-            self.program_status.pop_blocked()
+            if blocked:
+                self.program_status.pop_blocked()
 
     def secret(self, title: str, subtitle: str = "") -> str | None:
         """Something typed without being shown (an API key). It is returned to the caller and kept nowhere here."""
         self.asking = title
-        self.program_status.push_blocked("auth", title)
+        blocked = self.report_blocked("auth", title)
         try:
             return tui.secret(title, style=self.style, subtitle=subtitle, input=self.pt_input, output=self.pt_output,
                               log=self.log)
         finally:
             self.asking = None
-            self.program_status.pop_blocked()
+            if blocked:
+                self.program_status.pop_blocked()
 
     def wait(self, label: str, work: Any, tail: Any = None, *, status_kind: str | None = None) -> tuple[bool, Any]:
         """Run *work* (the network, a browser, a server starting) while the screen says what is being waited for;
         *tail* gives what a command has written so far, shown under it."""
         self.asking = label
-        if status_kind is not None:
-            self.program_status.push_blocked(status_kind, label)
+        blocked = status_kind is not None and self.report_blocked(status_kind, label)
         try:
             return tui.wait(label, work, style=self.style, input=self.pt_input, output=self.pt_output, log=self.log,
                             tail=tail)
         finally:
             self.asking = None
-            if status_kind is not None:
+            if blocked:
                 self.program_status.pop_blocked()
 
     def ask(self, title: str, subtitle: str = "", default: str = "", *, status_kind: str = "question") -> str | None:
         self.asking = title
-        self.program_status.push_blocked(status_kind, title)
+        blocked = self.report_blocked(status_kind, title)
         try:
             return tui.ask(title, style=self.style, subtitle=subtitle, default=default, input=self.pt_input,
                            output=self.pt_output, log=self.log)
         finally:
             self.asking = None
-            self.program_status.pop_blocked()
+            if blocked:
+                self.program_status.pop_blocked()
 
     def say(self, text: str, style_: str = "") -> None:
         self.renderer.info(Text(clean(text), style=style_))

@@ -115,7 +115,8 @@ class TerminalTheme:
     def report(self, match: re.Match[str]) -> None:
         scheme, mode, background, status_reply, da1 = match.groups()
         if status_reply is not None:
-            if self._status_reply is not None:
+            # only "?..." answers the query; other 7501 sequences are swallowed, so they are not typed
+            if status_reply.startswith("?") and self._status_reply is not None:
                 self._status_reply(status_reply)
             return
         if da1 is not None:

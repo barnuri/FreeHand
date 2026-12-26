@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any
 
+from prompt_toolkit.output.flush_stdout import flush_stdout
 from prompt_toolkit.output.plain_text import PlainTextOutput
 
 APP = "freehand"
@@ -24,7 +25,10 @@ STATES = ("idle", "working", "done", "blocked", "error", "clear")
 KINDS = ("question", "permission", "auth")
 QUERY = "\x1b]7501;?\x1b\\"
 DA1_QUERY = "\x1b[c"
-_OSC7501_RE = re.compile(rb"\x1b\]7501;[^\x07\x1b]*(?:\x07|\x1b\\)")
+_OSC7501_RE = re.compile(rb"\x1b\]7501;\?[^\x07\x1b]*(?:\x07|\x1b\\)")
+# ANSI sequences go as a whole, so their printable tail does not stay behind in the message.
+_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _DA1_RE = re.compile(rb"\x1b\[\?[0-9;]*c")
 
 # Populated with True when a startup probe confirms OSC 7501 support. Never caches False permanently so a late
@@ -84,7 +88,9 @@ def output_is_tty(output: Any) -> bool:
 
 def encode_msg(msg: str) -> str:
     """Bound the terminal report before splitting lines or encoding multi-line diagnostics."""
-    line = (msg.lstrip()[:4096].splitlines() or [""])[0].rstrip()[:512]
+    line = (msg.lstrip()[:4096].splitlines() or [""])[0]
+    # Receivers discard the whole report when the message holds any control character.
+    line = _CONTROL_RE.sub("", _ANSI_RE.sub("", line).replace("\t", " ")).strip()[:512]
     if not line:
         return ""
     return base64.b64encode(line.encode("utf-8")).decode("ascii")
@@ -157,7 +163,7 @@ class ProgramStatus:
         self.input = input
         self.output = output
         self.stream = stream
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # held across each write, so transitions keep their order
         self._override = env_override()
         self._supported: bool | None = (
             False if self._override is False
@@ -182,8 +188,13 @@ class ProgramStatus:
         if self.output is not None:
             if not output_is_tty(self.output):
                 return
-            self.output.write_raw(seq)
-            self.output.flush()
+            stdout = getattr(self.output, "stdout", None)
+            if stdout is not None:
+                # Reports come from worker threads too, and the output's own buffer is not thread safe.
+                flush_stdout(stdout, seq)
+            else:
+                self.output.write_raw(seq)
+                self.output.flush()
         elif self.stream is not None and stream_is_tty(self.stream):
             self.stream.write(seq)
             self.stream.flush()
@@ -198,7 +209,7 @@ class ProgramStatus:
             if self.output is not None and getattr(self.input, "vt100_parser", None) is None:
                 return
             self._probed = True
-        self._write(QUERY + DA1_QUERY)
+            self._write(QUERY + DA1_QUERY)
 
     def on_status_reply(self, _reply: str = "") -> None:
         """Handle an OSC 7501 query reply (even if it arrives late after DA1) and emit latest state."""
@@ -213,8 +224,8 @@ class ProgramStatus:
             if not was_supported:
                 pending = self._current
                 self._last_sent = None
-        if pending is not None:
-            self._emit(pending[0], pending[1])
+            if pending is not None:
+                self._emit(pending[0], pending[1])
 
     def on_da1(self, _reply: str = "") -> None:
         """Record that DA1 arrived. Does not permanently block a later OSC 7501 reply."""
@@ -230,7 +241,7 @@ class ProgramStatus:
             if state != "clear" and seq == self._last_sent:
                 return
             self._last_sent = seq
-        self._write(seq)
+            self._write(seq)
 
     def report(self, state: str, *, msg: str | None = None, kind: str | None = None,
                progress: int | None = None) -> None:
@@ -248,16 +259,15 @@ class ProgramStatus:
                 self._blocked.clear()
             else:
                 self._base = (state, kwargs)
-            active_blocked = bool(self._blocked)
-        if not active_blocked or state == "clear":
-            self._emit(state, kwargs)
+            if not self._blocked or state == "clear":
+                self._emit(state, kwargs)
 
     def push_blocked(self, kind: str, msg: str) -> None:
         """Enter a modal prompt waiting on the person (permission, question, auth)."""
         use_kind = kind if kind in KINDS else "question"
         with self._lock:
             self._blocked.append((use_kind, msg))
-        self._emit("blocked", {"kind": use_kind, "msg": msg})
+            self._emit("blocked", {"kind": use_kind, "msg": msg})
 
     def pop_blocked(self) -> None:
         """Leave the current modal prompt and restore the previous blocked prompt or base state."""
@@ -271,7 +281,7 @@ class ProgramStatus:
                 target = self._base
             else:
                 target = ("idle", {})
-        self._emit(target[0], target[1])
+            self._emit(target[0], target[1])
 
     def clear(self) -> None:
         """Clear Freehand's status record on exit."""
