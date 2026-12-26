@@ -49,7 +49,8 @@ class RunOutput:
                     answer.write(event.get("summary") or "")
                 with (self.directory / "result.json").open("x", encoding="utf-8") as result:
                     print(line, file=result)
-            if not self.as_json and not self.surface and event.get("summary"):
+            # A result without a model is a startup error, which the command line already printed.
+            if not self.as_json and not self.surface and "model" in event and event.get("summary"):
                 print(event["summary"], file=sys.stdout if event["status"] in ("done", "replied") else sys.stderr)
         if self.as_json:
             print(line, flush=True)
