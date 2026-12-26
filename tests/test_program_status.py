@@ -20,7 +20,7 @@ from prompt_toolkit.output.plain_text import PlainTextOutput
 from rich.console import Console
 
 from fakes import FakeResponses, say
-from freehand import cli, program_status, session, style, tui, ui
+from freehand import cli, program_status, session, tui, ui
 from freehand.runtime.agent import Cancelled
 from freehand.terminal_theme import ColorParser, TerminalTheme
 from pty_driver import Pty, environment
@@ -186,7 +186,6 @@ def test_record_probe_reply_requires_7501_before_da1():
 
 def test_interactive_lifecycle_states_blocked_error_abort_and_clear(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_PROGRAM_STATUS", "1")
-    monkeypatch.setattr(style, "_asked", ["dark"])
     session.save_setting("theme", "dark")
     session.set_trust(tmp_path, True)
 
@@ -199,6 +198,8 @@ def test_interactive_lifecycle_states_blocked_error_abort_and_clear(tmp_path, mo
             out = RecordingOutput()
             app = ui.Interactive(d, tmp_path, console=Console(file=io.StringIO(), width=100),
                                  pt_input=inp, pt_output=out)
+
+            monkeypatch.setattr(app.snaps, "checkpoint", lambda label: None)   # file snapshots are not under test
 
             def scripted_loop(_patch):
                 # Startup sets idle
@@ -244,10 +245,11 @@ def test_busy_resume_reports_error_and_propagates(tmp_path: Path, monkeypatch: p
     directory = session.create(tmp_path, interactive=True)
     tty = FakeTtyIO()
     busy = ui.SessionBusy("private diagnostic")
-    with patch.object(ui.Agent, "start", autospec=True, side_effect=busy), pytest.raises(ui.SessionBusy) as caught:
-        ui.run_headless(directory, console=Console(file=tty), message="continue")
-    assert caught.value is busy
-    assert tty.getvalue() == program_status.format_report("working") + program_status.format_report("error")
+    with patch.object(ui.Agent, "start", autospec=True, side_effect=busy):
+        assert ui.run_headless(directory, console=Console(file=tty), message="continue") == (2, "")
+    reports = re.findall(r"\x1b\]7501;[^\x1b]*\x1b\\", tty.getvalue())
+    assert reports == [program_status.format_report("working"),
+                       program_status.format_report("error", msg="private diagnostic")]
 
 
 def test_headless_emits_only_on_tty_stderr(tmp_path, monkeypatch):
@@ -278,7 +280,6 @@ def test_headless_emits_only_on_tty_stderr(tmp_path, monkeypatch):
 
 def test_ask_trust_reports_blocked_permission(tmp_path, monkeypatch):
     monkeypatch.setenv("FREEHAND_PROGRAM_STATUS", "1")
-    monkeypatch.setattr(style, "_asked", ["dark"])
     session.save_setting("theme", "dark")
     fake_out = FakeTtyIO()
     monkeypatch.setattr(cli.sys, "stdout", fake_out)

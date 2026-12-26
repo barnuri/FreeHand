@@ -4,7 +4,7 @@ Wire format:
     ESC ] 7501 ; state=<state>:app=freehand[:kind=...][:progress=...][:msg=<base64>] ESC \\
 
 Reports are only written to real TTYs (never to piped or non-TTY output). Auto-detection sends
-`ESC ] 7501 ; ? ESC \\` with DA1 (`ESC [ c`) in the startup query batch and never permanently disables
+`ESC ] 7501 ; ? ESC \\` with DA1 (`ESC [ c`) and never permanently disables
 status if a terminal replies late. `FREEHAND_PROGRAM_STATUS=0|1` overrides auto-detection.
 """
 from __future__ import annotations
@@ -50,11 +50,6 @@ def env_override() -> bool | None:
     if val in ("1", "true", "yes", "on"):
         return True
     return None
-
-
-def should_startup_probe() -> bool:
-    """Whether a startup query batch should include the OSC 7501 probe."""
-    return env_override() is None and not _startup_supported
 
 
 def record_probe_reply(reply: bytes) -> bool:
