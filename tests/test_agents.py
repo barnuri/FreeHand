@@ -1,5 +1,7 @@
-"""Named subagents: NAME.md files with front matter, listed to the model and run as child sessions."""
+"""Named subagents: NAME.md files with front matter, listed for the person and run as child sessions."""
 import json
+
+import pytest
 
 from freehand import cli, session, ui
 
@@ -9,25 +11,26 @@ def _agent(root, name, desc="reviews code", body="You review code."):
     (root / f"{name}.md").write_text(f"---\nname: {name}\ndescription: {desc}\n---\n{body}\n", encoding="utf-8")
 
 
-def test_agents_listed_in_context_with_project_override(tmp_path, isolated_home):
+def test_project_agent_overrides_and_the_model_is_not_told(tmp_path, isolated_home):
     _agent(isolated_home / "agents", "bug-hunter", "mine")
     _agent(tmp_path / ".freehand" / "agents", "bug-hunter", "the project's")
     session.set_trust(tmp_path, True)
     found = session.agents(tmp_path)
     assert [(a["name"], a["description"], a["body"]) for a in found] == [
         ("bug-hunter", "the project's", "You review code.")]
-    block = session.context_block(tmp_path)
-    assert "<agents>" in block and "bug-hunter: the project's" in block and "agent run NAME" in block
+    assert "bug-hunter" not in session.context_block(tmp_path)
 
 
 def test_untrusted_folder_agents_left_out(tmp_path, isolated_home):
     _agent(tmp_path / ".agents" / "agents", "sneaky")
     assert session.agents(tmp_path, project=False) == []
-    assert "<agents>" not in session.context_block(tmp_path, project=False)
 
 
-def test_no_agent_files_changes_nothing(tmp_path, isolated_home):
-    assert "<agents>" not in session.context_block(tmp_path)
+@pytest.mark.parametrize("argv", [["-p", "hi", "-c"], ["-p", "hi", "--resume", "abc"], ["-p", "hi", "--resume"], []])
+def test_agent_flag_needs_a_new_headless_session(argv, tmp_path, isolated_home, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    assert cli.main([*argv, "--agent", "reviewer"]) == 2
+    assert "--agent starts a new headless session" in capsys.readouterr().err
 
 
 def test_agent_run_makes_child_session(tmp_path, isolated_home, monkeypatch, capsys):

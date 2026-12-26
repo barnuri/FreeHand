@@ -1398,7 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
-    parser.add_argument("--agent", help="with -p: run as the named agent (see `freehand agent list`)")
+    parser.add_argument("--agent", help="with -p, in a new session: run as the named agent (see `freehand agent list`)")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort",
                         choices=["none", "low", "medium", "high", "xhigh", "max", "persistent"],
@@ -1552,6 +1552,9 @@ def main(argv: list[str] | None = None) -> int:
             return startup_error(problem, "environment", json_run)
     if args.command:
         return int(args.func(args))
+    if args.agent and (args.task is None or args.cont or args.resume is not None):
+        return startup_error("--agent starts a new headless session: use it with -p, without -c or --resume.",
+                             "invalid_request", json_run)
     cwd = Path.cwd()
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),

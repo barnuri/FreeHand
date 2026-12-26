@@ -1383,12 +1383,6 @@ def context_block(cwd: Path, max_chars: int = 40000, project: bool = True,
         rows = "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in listed)
         parts.append("<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a "
                      f"file when your task matches its description.\n{rows}\n</skills>")
-    named = agents(cwd, project)
-    if named:
-        rows = "\n".join(f"- {a['name']}: {a['description']}" for a in named)
-        parts.append("<agents>\nNamed subagents the person keeps. To run one, use bash: "
-                     f"`{own_command()} agent run NAME \"TASK\"` (it prints the agent's final answer; start several "
-                     f"in the background to run them in parallel).\n{rows}\n</agents>")
     from freehand import mcp
     names = list(mcp.servers(load_settings())) if mcp_names is None else mcp_names
     if names:
