@@ -79,15 +79,15 @@ def test_no_project_api_does_not_inherit_the_launch_folder_or_ask_for_trust(clie
     assert session.trust(c.cwd) is None
 
 
-def test_no_project_only_loads_personal_commands_and_skills(client, isolated_home):
+def test_no_project_only_loads_personal_commands_and_skills(default_profile, client):
     folder = client.hub.cwd
     session.set_trust(folder, True)
-    for base, name in [(folder / ".freehand", "projectonly"), (isolated_home, "personal")]:
+    for base, name in [(folder / ".freehand", "projectonly"), (default_profile, "personal")]:
         (base / "commands").mkdir(parents=True)
         (base / "commands" / f"{name}.md").write_text(f"A {name} command")
         (base / "skills" / name).mkdir(parents=True)
         (base / "skills" / name / "SKILL.md").write_text(f"---\nname: {name}\n---\nA skill")
-    shared = Path.home() / ".agents" / "skills" / "shared-personal"
+    shared = default_profile.parent / ".agents" / "skills" / "shared-personal"
     shared.mkdir(parents=True)
     (shared / "SKILL.md").write_text(
         "---\ndescription: A shared workflow\n---\nDraft the release notes.", encoding="utf-8")

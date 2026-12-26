@@ -16,7 +16,7 @@ class TestSharedSkills(unittest.TestCase):
         self.home = Path(directory.name).resolve()
         self.shared = self.home / ".agents" / "skills"
         self.shared.mkdir(parents=True)
-        self.managed = self.home / "custom" / "skills"
+        self.managed = self.home / ".freehand" / "skills"
         for target, attribute, path in ((Path, "home", self.home), (auth, "home", self.managed.parent)):
             mocked = patch.object(target, attribute, autospec=True, return_value=path)
             mocked.start()
@@ -60,7 +60,7 @@ class TestSharedSkills(unittest.TestCase):
         skills = session.skills(self.home, project=False)
         self.assertEqual([("notes", str(alias / "SKILL.md"))], [(s["name"], s["path"]) for s in skills])
 
-    def test_trusted_home_with_custom_freehand_home__managed_skill_still_wins(self) -> None:
+    def test_trusted_home_keeps_managed_skill_precedence(self) -> None:
         for root in (self.shared, self.managed):
             skill = root / "notes" / "SKILL.md"
             skill.parent.mkdir(parents=True)
@@ -68,3 +68,22 @@ class TestSharedSkills(unittest.TestCase):
         with patch.object(session, "git_root", autospec=True, return_value=None):
             skills = session.skills(self.home, project=True)
         self.assertEqual([str(self.managed / "notes" / "SKILL.md")], [s["path"] for s in skills])
+
+    def test_custom_profile_excludes_personal_roots_even_in_a_trusted_home(self) -> None:
+        custom = self.home / "custom"
+        with patch.object(auth, "home", return_value=custom):
+            self._check_custom_profile(custom)
+
+    def _check_custom_profile(self, custom: Path) -> None:
+        for root, name in [(self.shared, "shared-only"), (self.managed, "default-only"),
+                           (custom / "skills", "profile-only")]:
+            skill = root / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\ndescription: Personal skill\n---\n", encoding="utf-8")
+        for project in (False, True):
+            skills = session.skills(self.home, project=project)
+            self.assertEqual(["profile-only"], [s["name"] for s in skills])
+            block = session.context_block(self.home, project=project)
+            self.assertNotIn("shared-only", block)
+            self.assertNotIn("default-only", block)
+            self.assertIn("profile-only", block)
