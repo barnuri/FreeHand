@@ -28,8 +28,8 @@
 
 **An agent harness that leaves the decisions to the model.**
 
-Freehand gives a frontier model a runtime description of about 200 words, `bash`, and control over its own context.
-Against Codex, Claude Code, Gemini CLI, OpenCode, Pi and DeepSeek Harness, on five benchmarks with three model
+Freehand gives a frontier model a runtime description of about 200 words, one `bash` tool, and control over its own
+context. Against Codex, Claude Code, Gemini CLI, OpenCode, Pi and DeepSeek Harness, on five benchmarks with three model
 families, it scored highest and cost least in every setting we ran, and it was fastest on average.
 
 **Use it with a frontier model.** Freehand leaves the decisions to the model, so it pays off when the model can make
@@ -48,14 +48,15 @@ them well: with weaker models, traditional harnesses still do better ([Results](
 
 ## News
 
+- **[2026.12]** 🪟 **Native Windows support is now in preview.** Run the CLI, web interface and x64 desktop app
+  without WSL. [Get started](docs/windows.md).
 - **[2026.12]** ⭐ Thank you to everyone who starred Freehand! See them all on the [stargazers page](https://microsoft.github.io/FreeHand/stargazers/).
 - **[2026.12]** 📄 Released the [Freehand paper](https://arxiv.org/abs/2612.02442) and open-sourced `freehand-ai` on [PyPI](https://pypi.org/project/freehand-ai/).
 
 ## Install
 
-Supported platforms: **macOS and Linux**. The CLI and web interface also run in Linux under WSL2.
-**Native Windows: coming soon.** Desktop builds target macOS (Apple Silicon and Intel) and Linux (x64);
-see [desktop/README.md](desktop/README.md) for build details.
+Supported platforms: **macOS, Linux and Windows (Preview)** (also Linux under WSL2). Desktop builds target
+macOS (Apple Silicon and Intel), Linux (x64) and Windows (x64); see [desktop/README.md](desktop/README.md) for details.
 
 On macOS or Linux:
 
@@ -63,16 +64,25 @@ On macOS or Linux:
 curl -LsSf https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh
 ```
 
-Or install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
+On macOS or Linux, you can also install from [PyPI](https://pypi.org/project/freehand-ai/) (Python 3.10+):
 
 ```bash
 pip install freehand-ai
 # or: uv tool install freehand-ai
 ```
 
-The script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own Python 3.12. If you
-already have uv, the same thing is `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
-`freehand update` upgrades the uv tool installation. To work on Freehand itself, see [Development](#development).
+**Native Windows (Preview):** Requires Freehand 0.2.0 or later.
+
+- **Desktop:** [Install the Windows x64 app](#windows-x64). No separate CLI installation is needed.
+- **CLI and web:** Install [Git for Windows](https://git-scm.com/download/win) and [uv](https://docs.astral.sh/uv/).
+  In PowerShell, run `uv tool install --python 3.12 freehand-ai`, then `freehand doctor` to check Git Bash.
+  To install from a checkout instead, run `.\install.ps1` in its root.
+
+See the [Windows guide](docs/windows.md) for updates and limitations.
+
+On macOS and Linux, the script installs [uv](https://docs.astral.sh/uv/) if it is missing, then Freehand with its own
+Python 3.12. With uv, use `uv tool install --python 3.12 git+https://github.com/microsoft/FreeHand`.
+`freehand update` upgrades a uv installation there. To work on Freehand itself, see [Development](#development).
 
 ## Quick start
 
@@ -101,6 +111,18 @@ Every command, key, slash command and setting is in [docs/usage.md](docs/usage.m
 The desktop app is optional. It puts files, changes, Git and a terminal next to the conversation, and shares its
 sessions and settings with the terminal, so a session started in one continues in the other.
 
+Sign in from the app, or with `freehand login`. More in [desktop/README.md](desktop/README.md),
+[docs/web-ui.md](docs/web-ui.md) and [docs/workbench.md](docs/workbench.md).
+
+#### Windows x64
+
+Install [Git for Windows](https://git-scm.com/download/win), then download and run `Freehand-Setup-*.exe` from
+[GitHub Releases](https://github.com/microsoft/FreeHand/releases). Open **Freehand** from the Start menu. The app includes the
+CLI. The preview installer is unsigned: if SmartScreen stops it, check the file against `SHA256SUMS-desktop.txt`, then
+choose **More info** and **Run anyway**. You can also [build it from source](docs/windows.md#build-the-desktop-app).
+
+#### macOS and Linux
+
 Unsigned preview installers (macOS Apple Silicon `.dmg`/`.zip` and Linux `.AppImage`, `.deb` and `.rpm`) are
 available on [GitHub Releases](https://github.com/microsoft/FreeHand/releases). Because signed and notarized macOS
 builds are not published yet, drag **Freehand.app** into **Applications** and clear the quarantine attribute once
@@ -117,9 +139,6 @@ git clone https://github.com/microsoft/FreeHand.git && cd FreeHand/desktop
 npm install
 npm run app        # builds desktop/dist/mac-arm64/Freehand.app; `npm start` runs it without building
 ```
-
-Sign in from the app, or with `freehand login`. More in [desktop/README.md](desktop/README.md),
-[docs/web-ui.md](docs/web-ui.md) and [docs/workbench.md](docs/workbench.md).
 
 ## The idea
 
@@ -139,7 +158,7 @@ For weaker models these presets are a crutch; for frontier models they become a 
 | Decision | Typical harness | Freehand |
 |---|---|---|
 | How to approach the task (strategy) | rules, workflows and reminders in a long system prompt | a purely descriptive runtime prompt, with no rules |
-| What tools to use (execution) | dozens of pre-designed tools | `bash` for execution, `request_user_input` in chat |
+| What tools to use (execution) | dozens of pre-designed tools | one `bash` tool, from which the model builds what the task needs |
 | How long a command runs (execution) | fixed timeouts and poll intervals | the model sets each command's timeout and can run jobs detached |
 | What stays in context (memory) | automatic compaction at a fixed threshold | the model manages its own context at runtime |
 
@@ -149,16 +168,8 @@ While it is off, a last-resort fallback summarizes only when the context would n
 a small model does not end its turn there.
 Its implementation is adapted from [pi](https://github.com/badlogic/pi-mono).
 
-In the terminal, browser and desktop app, the model can ask up to four questions at a time with
-`request_user_input`. Choose an option or type your own answer. Use Tab to switch questions and Esc to decline.
-You can review multiple answers before submitting. Unattended runs expose only `bash`.
-
-For clients adapting OpenCode questions, `multiple` is accepted as an alias for `multiSelect`. Use one flag per
-question. Send the pending request's `id`, `"action": "submit"` and one list of labels per question to
-`POST /api/sessions/{session}/answer`, for example `"answers": [["Grid"], ["Daily", "Weekly"]]`.
-One unlisted string per question counts as a custom answer. The usual single-choice limit still applies.
-
-After every turn the model sees its own meter: context size, tokens (with the cached share), cost and elapsed time.
+Before the task begins the model sees about 0.35K tokens and one tool. After every turn it also sees its own meter:
+context size, tokens (with the cached share), cost and elapsed time.
 
 The model-facing side stays this small on purpose. The human-facing side is complete: the desktop app (beta), a
 browser interface (`freehand web`) and a terminal interface, with streaming Markdown, interrupt, sessions and resume,
@@ -217,7 +228,7 @@ See [Benchmark runs](docs/benchmarks.md) for setup and configuration.
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
 | Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |
 | Google Vertex AI | `pip install 'freehand-ai[vertex]'` and `gcloud auth application-default login`, then `freehand login vertex` (Gemini) or `freehand login vertex-claude`, with the project |
-| Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
+| Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --model <id> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 
 `/model` switches the model, and the provider with it, in a running session.

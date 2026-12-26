@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 
 import pytest
 
@@ -25,14 +26,25 @@ def started(tmp_path, isolated_home):
         srv.close()
 
 
+def quit_once_the_turn_is_over(term: Pty) -> int:
+    # The receipt is printed a moment before the turn ends, and until then Ctrl-D only says the model is working.
+    # A second Ctrl-D within three seconds would stop the turn instead, so wait longer than that before pressing again.
+    for _ in range(4):
+        term.send("\x04")
+        try:
+            return term.wait_exit(3.5)
+        except subprocess.TimeoutExpired:
+            pass
+    return term.wait_exit()
+
+
 def test_quitting_gives_the_terminal_back_as_it_was(started):
     # Left as the full screen sets them, the shell afterwards cuts every long line at the edge (no wrapping) or
     # prints mouse movements as text.
     started.wait_for("Ask anything")
     started.send("hi\r")
-    started.wait_for("Worked for")                         # Ctrl-D quits only once the turn is over
-    started.send("\x04")
-    assert started.wait_exit() == 0
+    started.wait_for("Worked for")
+    assert quit_once_the_turn_is_over(started) == 0
     assert started.mode(1049) is False                      # the alternate screen is left
     assert started.mode(7) is True                          # lines wrap again
     assert started.mode(25) is not False                    # the cursor shows
@@ -119,27 +131,3 @@ def test_a_task_after_freehand_is_the_first_message(tmp_path, isolated_home):
 def test_the_first_word_that_is_no_command_is_the_message(argv, rest, first):
     from freehand import cli
     assert cli.first_message(argv, {"sessions", "login", "web"}) == (rest, first)
-
-
-def test_first_turn_question_preview_and_notes(tmp_path, isolated_home):
-    from test_questions import CHOICE, ask, result
-
-    work = tmp_path / "work"
-    work.mkdir()
-    srv = FakeResponses([[ask(CHOICE)], [say("Received.")]])
-    session.save_setting("api_base", srv.url)
-    session.set_trust(work, True)
-    term = Pty(["ask me"], work, environment(tmp_path, isolated_home, OPENAI_API_KEY="sk-test"))
-    try:
-        term.wait_for("Which layout?", timeout=6)
-        term.send("\x1b[B")
-        term.wait_for("[A] [B]", timeout=4)
-        term.send("nmore padding\r2")
-        term.wait_for("Received.", timeout=6)
-        term.wait_for("Ask anything", timeout=4)
-        assert "Grid" in result(srv) and "Notes: more padding" in result(srv)
-        term.send("\x04")
-        assert term.wait_exit() == 0
-    finally:
-        term.close()
-        srv.close()
