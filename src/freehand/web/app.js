@@ -1836,8 +1836,7 @@ function showEvent(ev) {
         view.turnStart = Date.now();
         setState({ ...view.state, busy: true, stopping: false });
       }
-      if (!ev.queued) {                               // the one "Try again" sends, and only the newest failure has it
-        view.asked = { n: ev.n, text: ev.text };
+      if (!ev.queued) {
         (view.replayRoot || log).querySelectorAll(".again").forEach((b) => b.remove());
         if (!view.replaying) setChanges(null);        // a new message: nothing has changed since it yet
       }
@@ -1899,6 +1898,12 @@ function showEvent(ev) {
       toBottom();
       break;
     }
+    case "turn_resume":
+      (view.replayRoot || log).querySelector(".receipt .again")?.closest(".receipt").remove();
+      if (!view.replaying && view.state && !view.state.busy) {
+        setState({ ...view.state, busy: true, stopping: false });
+      }
+      break;
     case "model_call":
       view.callNodes = new Set();
       view.retry = null;
@@ -2081,12 +2086,11 @@ function showEvent(ev) {
           mark.append(icon("alert"));
           receipt.append(mark, withLinks(el("span", "said"), text));
         } else withLinks(receipt, text);
-        if (ev.status === "error" && view.asked) {      // as ChatGPT has it: the same message once more
+        if (ev.status === "error" && Number.isSafeInteger(ev.turn)) {
           const again = el("button", "again", "Try again");
           again.type = "button";
-          again.title = "Rewind the conversation to before your last message and send it again";
-          const { n, text: asked } = view.asked;
-          again.addEventListener("click", () => tryAgain(n, asked));
+          again.title = "Continue from the last saved step";
+          again.addEventListener("click", () => tryAgain(ev.turn, again));
           receipt.append(again);
         }
       }
@@ -2160,7 +2164,7 @@ function withLinks(node, text) {
 function replay(history, busy, root) {
   if (root !== log) {
     Object.assign(view, { retry: null, callNodes: new Set(), text: null, tool: null, group: null, editing: null,
-      workDescription: "", paced: new Set(), userMessages: new Set(), sent: [], asked: null, clock: 0 });
+      workDescription: "", paced: new Set(), userMessages: new Set(), sent: [], clock: 0 });
   }
   view.replayRoot = root;
   view.replaying = true;
@@ -6342,33 +6346,17 @@ function putBack(id, recovery) {
   };
 }
 
-// "Try again": the conversation back to before the person's message *n*, and *text* sent in its place with the
-// message's images. Not sent, the words and images go to the input.
-const tryAgain = guard(async (n, text) => {
-  if (view.state && atWork(view.state)) { toast("this waits until the model is done"); return; }
-  const id = view.session, load = sessionLoad;
-  const current = () => view.session === id && sessionLoad === load;
-  const done = await api(at("rewind"), { n, what: "conversation" });
-  if (!current()) return;
-  drawHistory(done.history);
-  setState(done.state);
-  const pictures = done.pictures || [];
-  view.sentPics = pictures.length ? pictures.map((name) => authURL(`/api/sessions/${view.session}/images/${name}`)) : null;
-  const sentState = view.state;
+const tryAgain = guard(async (turn, button) => {
+  if (atWork(view.state)) { toast("this waits until the model is done"); return; }
+  const load = sessionLoad;
+  button.disabled = true;
   try {
-    await api(at("message"), { text, pictures });
-  } catch (err) {
-    if (!current()) return;
-    view.sentPics = null;
-    restoreUserMessage(text);                        // rewound but not sent: keep its files out of the editable text
-    await attachStored(pictures);
-    throw err;
+    await api(at("resume"), { turn });
+    if (load === sessionLoad) input.focus();
+  } finally {
+    button.disabled = false;
   }
-  if (!current()) return;
-  view.turnStart = Date.now();
-  if (view.state === sentState) setState({ ...view.state, busy: true, stopping: false });
-  input.focus();
-});
+}, true);
 
 const branch = guard(async (n) => {
   if (view.state && view.state.busy) { toast("this waits until the model is done"); return; }
