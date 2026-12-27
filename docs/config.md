@@ -203,7 +203,8 @@ their saved configuration; Settings → Endpoint & gateway sets defaults for new
 WebSocket failures can fall back to HTTPS; the interface announces the switch. Browser/desktop and terminal
 show retry counts, waits and diagnostics. Browser reconnections restore the live retry state. Failed streamed
 blocks are removed together before a new attempt; completed tool results stay. Final errors keep the provider's
-details. The **Try again** button resends the last user message after rewinding only the conversation; files stay.
+details. **Try again** retries the failed model request with the saved conversation, including completed tool
+results. It does not rewind the conversation or files, resend your message, or add a new one.
 
 ### Reasoning effort
 
