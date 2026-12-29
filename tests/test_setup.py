@@ -238,6 +238,35 @@ def test_print_mode_continues_the_last_session_of_the_directory(tmp_path, monkey
     assert cli.main(["--resume", "no-such-session", "-p", "x"]) == 2
 
 
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("pick", ["--continue", "--resume"])
+def test_print_mode_fork_leaves_the_original_session_as_it_was(tmp_path, monkeypatch, capsys, pick, as_json):
+    srv = FakeResponses([[say("first done")], [say("second done")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "first task"]) == 0
+        [before] = session.for_cwd(tmp_path, interactive_only=False)
+        d = before["path"]
+        transcript = (d / "transcript.json").read_bytes()
+        capsys.readouterr()
+        picked = [pick, d.name] if pick == "--resume" else [pick]
+        assert cli.main([*picked, "--fork", "-p", "second task", *(["--json"] if as_json else [])]) == 0
+    finally:
+        srv.close()
+    out = capsys.readouterr()
+    found = session.for_cwd(tmp_path, interactive_only=False)
+    assert len(found) == 2 and (d / "transcript.json").read_bytes() == transcript
+    [copy] = [s["path"] for s in found if s["path"] != d]
+    assert f"Forked {d.name} into {copy.name}." in out.err
+    if as_json:
+        assert json.loads(out.out.splitlines()[0])["id"] == copy.name
+    else:
+        assert out.out == "second done\n"
+    users = [i["content"][0]["text"] for i in srv.requests[1]["input"] if i.get("role") == "user"]
+    assert users[0].endswith("first task\n") and users[1] == "second task"
+
+
 @pytest.mark.parametrize("previous_calls", [1, 2, 3])
 def test_print_mode_resume_gets_a_full_max_turns_budget(tmp_path, monkeypatch, capsys, previous_calls):
     script = [[call("bash", k, command="true")] for k in range(1, previous_calls)]
